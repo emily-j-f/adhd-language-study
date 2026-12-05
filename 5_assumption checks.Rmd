@@ -1,0 +1,660 @@
+---
+title: "ADHD language study assumption checks"
+author: "Emily Friedel"
+date: "`r Sys.Date()`"
+output:
+  word_document: default
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Setup
+
+### Load libraries
+
+```{r libraries}
+library(tidyverse)
+library(ggplot2)
+library(nnet)
+library(VIM)
+library(car)
+library(mitools)
+library(car)
+library(nnet)
+library(rstatix)
+library(splines)
+library(here)
+```
+
+### Import clean df and rename for analysis
+
+```{r import-clean-df}
+obs_df <- read_csv(here("adhd_language_clean.csv"))
+imp_dfs <- readRDS(here("imp_dfs.rds"))
+```
+
+### Initial checks
+
+```{r initial-checks}
+head(obs_df)
+str(obs_df)
+```
+
+## 1. Assumption check chi-squared goodness of fit: expected cell counts
+
+```{r expected-cells}
+# ADHD preference variables
+adhd_vars <- c("own_adhd", "other_adhd", "third_party_adhd")
+
+# Omnibus chi-square assumption checks
+expected_omnibus_list <- list()
+
+for (var in adhd_vars) {
+  
+  df_sub <- obs_df %>%
+    filter(!is.na(.data[[var]]))
+  
+  # Ensure consistent factor levels
+  prefs <- factor(
+    df_sub[[var]],
+    levels = c("PF", "IF", "both")
+  )
+  
+  # Observed frequencies
+  observed <- table(prefs)
+  
+  # Total non-missing N
+  N_total <- sum(observed)
+  
+  # Equal expected frequencies
+  n_categories <- length(levels(prefs))
+  expected <- rep(N_total / n_categories, n_categories)
+  
+  expected_omnibus_list[[var]] <- tibble(
+    variable = var,
+    level = names(observed),
+    observed = as.numeric(observed),
+    expected = expected,
+    expected_ok = expected >= 5
+  )
+}
+
+expected_omnibus <- bind_rows(expected_omnibus_list)
+
+expected_omnibus
+
+pairwise_expected_list <- list()
+
+for (var in adhd_vars) {
+  
+  df_sub <- obs_df %>% filter(!is.na(.data[[var]]))
+  
+  make_pair <- function(levels_pair, label) {
+    counts <- df_sub %>%
+      filter(.data[[var]] %in% levels_pair) %>%
+      count(.data[[var]])
+    named <- setNames(counts$n, counts[[var]])
+    named <- named[levels_pair]
+    named[is.na(named)] <- 0
+    
+    N <- sum(named)
+    expected <- N / 2
+    
+    tibble(
+      variable = var,
+      comparison = label,
+      level = levels_pair,
+      observed = as.numeric(named),
+      expected = expected,
+      expected_ok = expected >= 5
+    )
+  }
+  
+  pairwise_expected_list[[paste0(var, "_PF_IF")]]   <- make_pair(c("PF", "IF"), "PF vs IF")
+  pairwise_expected_list[[paste0(var, "_PF_both")]] <- make_pair(c("PF", "both"), "PF vs both")
+  pairwise_expected_list[[paste0(var, "_IF_both")]] <- make_pair(c("IF", "both"), "IF vs both")
+}
+
+pairwise_expected <- bind_rows(pairwise_expected_list)
+pairwise_expected
+```
+
+## 2. Assumption checks multinomial regression assumption checks
+
+### 2.1 Sparse cells collapsed variables
+
+```{r sparse-cells-collapsed}
+# First imputed dataset
+completed <- imp_dfs[[1]]
+
+# Variables
+adhd_vars <- c("own_adhd", "other_adhd", "third_party_adhd")
+predictors <- c("gender_3", "education_2", "country_3", "autism")
+
+# Loop through outcomes and predictors
+for (outcome in adhd_vars) {
+  cat("\nOutcome:", outcome, "\n")
+  for (pred in predictors) {
+    cat("Predictor:", pred, "\n")
+    print(table(completed[[outcome]], completed[[pred]]))
+    cat("\n")
+  }
+}
+```
+
+### 2.2 Multicollinearity
+
+```{r multicollinearity}
+predictors <- c(
+  "gender_3",
+  "autism",
+  "age_c",
+  "disability_identity_c",
+  "education_2",
+  "country_3"
+)
+
+# Calculate VIF/GVIF within each imputed dataset
+vif_results <- lapply(imp_dfs, function(df) {
+  
+  # Arbitrary numeric outcome required to fit the linear model
+  df$dummy_y <- rnorm(nrow(df))
+  
+  # Model containing predictors only
+  fit <- lm(
+    as.formula(
+      paste("dummy_y ~", paste(predictors, collapse = " + "))
+    ),
+    data = df
+  )
+  
+  car::vif(fit)
+})
+
+names(vif_results) <- paste0(
+  "Imputation_", seq_along(imp_dfs)
+)
+
+# View results for each imputation
+vif_results
+```
+
+### 2.3 Linearity of logit
+
+```{r linearity-logit}
+# Variables
+outcome_vars <- c(
+  "own_adhd",
+  "other_adhd",
+  "third_party_adhd"
+)
+
+numeric_preds <- c(
+  "age_c",
+  "disability_identity_c"
+)
+
+ref_level <- "PF"
+
+# Data: first imputed dataset
+df1 <- imp_dfs[[1]]
+
+# Function: Linearity of numeric predictors vs logit
+check_linearity_empirical <- function(
+    df,
+    outcome_vars,
+    numeric_preds,
+    ref_level = "PF",
+    n_bins = 10
+) {
+  
+  plots <- list()
+  
+  for (outcome in outcome_vars) {
+    
+    df[[outcome]] <- factor(df[[outcome]])
+    non_ref <- setdiff(levels(df[[outcome]]), ref_level)
+    
+    for (pred in numeric_preds) {
+      
+      for (cat in non_ref) {
+        
+        df_sub <- df %>%
+          filter(
+            !is.na(.data[[pred]]),
+            .data[[outcome]] %in% c(ref_level, cat)
+          ) %>%
+          mutate(
+            binary_y = ifelse(.data[[outcome]] == cat, 1, 0)
+          )
+        
+        # Only proceed if both 0 and 1 exist
+        if (length(unique(df_sub$binary_y)) > 1) {
+          
+          df_sub <- df_sub %>%
+            mutate(
+              bin = cut(
+                .data[[pred]],
+                breaks = n_bins,
+                include.lowest = TRUE
+              )
+            ) %>%
+            group_by(bin) %>%
+            summarise(
+              bin_mid = mean(.data[[pred]], na.rm = TRUE),
+              prop = mean(binary_y),
+              n = n(),
+              .groups = "drop"
+            ) %>%
+            filter(
+              !is.na(prop),
+              prop > 0,
+              prop < 1
+            ) %>%
+            mutate(
+              emp_logit = log(prop / (1 - prop))
+            )
+          
+          p <- ggplot(
+            df_sub,
+            aes(x = bin_mid, y = emp_logit)
+          ) +
+            geom_point(size = 2, color = "darkred") +
+            geom_smooth(
+              aes(x = bin_mid, y = emp_logit),
+              method = "loess",
+              color = "blue"
+            ) +
+            labs(
+              x = pred,
+              y = "Empirical logit",
+              title = paste0(
+                "Linearity check: ",
+                pred,
+                " vs logit of ",
+                cat,
+                " (ref = ",
+                ref_level,
+                ")"
+              )
+            ) +
+            theme_minimal()
+          
+          plots[[paste0(
+            outcome, "_", pred, "_", cat
+          )]] <- p
+        }
+      }
+    }
+  }
+  
+  return(plots)
+}
+
+# Run
+linearity_plots <- check_linearity_empirical(
+  df1,
+  outcome_vars,
+  numeric_preds,
+  ref_level
+)
+
+# Sanity check before printing
+length(linearity_plots)
+names(linearity_plots)
+
+# Display plots
+for (p in linearity_plots) {
+  print(p)
+}
+```
+
+### 2.4 Splines vs no splines comparison
+
+```{r splines-vs-no}
+fit_comparison_obs_list <- list()
+
+for (outcome in adhd_vars) {
+
+  df_sub <- obs_df
+
+# Set outcome as 3-level multinomial factor
+  df_sub[[outcome]] <- factor(
+    df_sub[[outcome]],
+    levels = c("PF", "IF", "both")
+  )
+
+# Check outcome levels
+  lvl_counts <- table(
+    df_sub[[outcome]],
+    useNA = "no"
+  )
+
+  message(
+    sprintf(
+      "Outcome '%s': PF=%d, IF=%d, both=%d",
+      outcome,
+      lvl_counts["PF"],
+      lvl_counts["IF"],
+      lvl_counts["both"]
+    )
+  )
+
+  if (
+    any(is.na(lvl_counts[c("PF", "IF", "both")])) ||
+    any(lvl_counts[c("PF", "IF", "both")] < 5)
+  ) {
+
+    warning(sprintf(
+      "Outcome '%s': one or more outcome levels have fewer than 5 observations. Skipped.",
+      outcome
+    ))
+
+    next
+  }
+
+
+# Define nested models
+  form_full <- as.formula(
+    paste0(
+      outcome,
+      " ~ ns(age_c, df = 3) + gender_3 + autism + ",
+      "ns(disability_identity_c, df = 3) + education_2 + country_3"
+    )
+  )
+
+  form_red <- as.formula(
+    paste0(
+      outcome,
+      " ~ age_c + gender_3 + autism + ",
+      "disability_identity_c + education_2 + country_3"
+    )
+  )
+
+
+# Fit spline model
+  fit_full <- tryCatch(
+    multinom(
+      form_full,
+      data = df_sub,
+      trace = FALSE,
+      maxit = 300
+    ),
+    error = function(e) {
+
+      warning(sprintf(
+        "Outcome '%s': spline model failed: %s",
+        outcome,
+        conditionMessage(e)
+      ))
+
+      NULL
+    }
+  )
+
+
+# Fit linear model
+  fit_red <- tryCatch(
+    multinom(
+      form_red,
+      data = df_sub,
+      trace = FALSE,
+      maxit = 300
+    ),
+    error = function(e) {
+
+      warning(sprintf(
+        "Outcome '%s': linear model failed: %s",
+        outcome,
+        conditionMessage(e)
+      ))
+
+      NULL
+    }
+  )
+
+
+# Skip if either model failed
+  if (is.null(fit_full) || is.null(fit_red)) {
+    next
+  }
+
+
+# Check convergence
+  if (fit_full$convergence != 0) {
+
+    warning(sprintf(
+      "Outcome '%s': spline model did not converge. Skipped.",
+      outcome
+    ))
+
+    next
+  }
+
+  if (fit_red$convergence != 0) {
+
+    warning(sprintf(
+      "Outcome '%s': linear model did not converge. Skipped.",
+      outcome
+    ))
+
+    next
+  }
+
+# Calculate number of additional parameters
+  n_coef_full <- length(coef(fit_full))
+  n_coef_red  <- length(coef(fit_red))
+
+  k <- n_coef_full - n_coef_red
+
+
+# Likelihood-ratio statistic
+  lr_stat <- fit_red$deviance - fit_full$deviance
+
+  if (lr_stat < 0) {
+
+    warning(sprintf(
+      "Outcome '%s': LR statistic was negative (%.6f).",
+      outcome,
+      lr_stat
+    ))
+
+    lr_stat <- max(lr_stat, 0)
+  }
+
+
+# LR test
+  p_value <- pchisq(
+    lr_stat,
+    df = k,
+    lower.tail = FALSE
+  )
+
+
+# Store results
+  fit_comparison_obs_list[[outcome]] <- data.frame(
+
+    outcome = outcome,
+
+    n_obs = nrow(df_sub),
+
+    k_params = k,
+
+    AIC_spline = AIC(fit_full),
+
+    AIC_linear = AIC(fit_red),
+
+    delta_AIC =
+      AIC(fit_full) - AIC(fit_red),
+
+    BIC_spline = BIC(fit_full),
+
+    BIC_linear = BIC(fit_red),
+
+    delta_BIC =
+      BIC(fit_full) - BIC(fit_red),
+
+    LR_chisq = lr_stat,
+
+    df = k,
+
+    p.value = p_value
+  )
+}
+
+
+# Combine results
+if (length(fit_comparison_obs_list) == 0) {
+
+  stop(
+    paste0(
+      "No models were successfully fitted. ",
+      "Check the warnings/messages above to see why each outcome was skipped."
+    )
+  )
+
+}
+
+
+model_fit_comparison_obs <- bind_rows(
+  fit_comparison_obs_list
+) %>%
+  mutate(
+    p.fdr = p.adjust(
+      p.value,
+      method = "BH"
+    )
+  ) %>%
+  mutate(
+    across(
+      where(is.numeric),
+      ~ round(.x, 3)
+    )
+  )
+
+
+# Print results
+print(model_fit_comparison_obs)
+```
+
+## 3. Assumption checks paired t-tests
+
+```{r paired-t-checks}
+# Reshape data into paired PF / IF observations
+pf_if_cols <- grep("_(pf|if)$", names(obs_df), value = TRUE)
+
+df_long <- obs_df %>%
+  mutate(respondent_id = row_number()) %>%
+  pivot_longer(
+    cols = all_of(pf_if_cols),
+    names_to = c("user_group", "preference"),
+    names_pattern = "(.*)_(pf|if)$",
+    values_to = "score"
+  ) %>%
+  mutate(
+    preference = factor(
+      preference,
+      levels = c("pf", "if"),
+      labels = c("PF", "IF")
+    )
+  )
+
+
+# Create paired difference scores
+df_differences <- df_long %>%
+  pivot_wider(
+    id_cols = c(respondent_id, user_group),
+    names_from = preference,
+    values_from = score
+  ) %>%
+  mutate(
+    difference = PF - IF
+  ) %>%
+  filter(!is.na(difference))
+
+# Shapiro-Wilk normality tests
+normality_results <- bind_rows(
+  
+  lapply(unique(df_differences$user_group), function(ug) {
+    
+    paired_diff <- df_differences %>%
+      filter(user_group == ug) %>%
+      pull(difference)
+    
+    n <- length(paired_diff)
+    
+    if (n < 3) {
+      return(NULL)
+    }
+    
+    sw <- shapiro.test(paired_diff)
+    
+    data.frame(
+      user_group = ug,
+      n_pairs = n,
+      Shapiro_W = round(as.numeric(sw$statistic), 3),
+      Shapiro_p = sw$p.value
+    )
+  })
+)
+
+normality_results <- normality_results %>%
+  mutate(
+    Shapiro_p = ifelse(
+      Shapiro_p < .001,
+      "< .001",
+      sprintf("%.3f", Shapiro_p)
+    )
+  )
+
+normality_results
+
+
+# Histograms of paired difference scores
+histogram_plot <- ggplot(
+  df_differences,
+  aes(x = difference)
+) +
+  geom_histogram(
+    bins = 30,
+    na.rm = TRUE
+  ) +
+  facet_wrap(
+    ~ user_group,
+    scales = "free"
+  ) +
+  labs(
+    x = "Paired difference (PF - IF)",
+    y = "Frequency",
+    title = "Distribution of paired PF - IF difference scores"
+  ) +
+  theme_minimal()
+
+print(histogram_plot)
+
+# Q-Q plots of paired difference scores
+qq_plot <- ggplot(
+  df_differences,
+  aes(sample = difference)
+) +
+  stat_qq() +
+  stat_qq_line() +
+  facet_wrap(
+    ~ user_group,
+    scales = "free"
+  ) +
+  labs(
+    x = "Theoretical quantiles",
+    y = "Sample quantiles",
+    title = "Q-Q plots of paired PF - IF difference scores"
+  ) +
+  theme_minimal()
+
+print(qq_plot)
+```
+
+

@@ -1,0 +1,468 @@
+---
+title: "ADHD language study descriptives"
+author: "Emily Friedel"
+date: "`r Sys.Date()`"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Setup
+
+### Load libraries
+
+```{r libraries}
+library(tidyverse)
+library(ggplot2)
+library(psych)
+library(here)
+```
+
+### Import clean df
+
+```{r import-data}
+obs_df <- read_csv(here("adhd_language_clean.csv"))
+```
+
+### Initial checks
+
+```{r initial-checks}
+head(obs_df)
+str(obs_df)
+```
+
+## 1. Descriptive summaries
+
+### 1.1 Summary functions
+
+```{r summary-functions}
+# Categorial variables summary function
+cat_summary <- function(df, var) {
+  df %>%
+    count({{ var }}, name = "count") %>%
+    mutate(
+      percent = round(100 * count / sum(count), 2)
+    )
+}
+# Continuous variables summary function
+cont_summary <- function(df, var) {
+  df %>%
+    summarise(
+      n = sum(!is.na({{ var }})),
+      missing = sum(is.na({{ var }})),
+      mean = mean({{ var }}, na.rm = TRUE),
+      sd = sd({{ var }}, na.rm = TRUE),
+      min = min({{ var }}, na.rm = TRUE),
+      median = median({{ var }}, na.rm = TRUE),
+      max = max({{ var }}, na.rm = TRUE)
+    )
+}
+```
+
+### 1.2 Continuous variables summaries
+
+```{r continuous-summaries, results='asis'}
+continuous_vars <- tribble(
+  ~var,                        ~label,                ~xlab,
+  "age",                       "Age",                 "Age (years)",
+  "age_diagnosed",             "Age Diagnosed",       "Age Diagnosed (years)",
+  "disability_identity_total", "Disability identity", "Disability identity"
+)
+
+for (i in seq_len(nrow(continuous_vars))) {
+  v     <- continuous_vars$var[i]
+  label <- continuous_vars$label[i]
+  xlab  <- continuous_vars$xlab[i]
+
+  cat("###", label, "\n\n")
+
+  print(cont_summary(obs_df, !!rlang::sym(v)))
+
+  p <- ggplot(obs_df, aes(.data[[v]])) +
+    geom_histogram(binwidth = 1) +
+    labs(x = xlab, y = "Frequency") +
+    theme_minimal()
+  print(p)
+
+  cat("\n\n")
+}
+```
+
+### 1.3 Categorical variables summaries
+
+```{r categorical-summaries, results='asis'}
+# Each list element is one heading; give it more than one variable to print
+# several summaries under the same heading (as Gender and Education did
+# originally)
+categorical_vars <- list(
+  "Gender"              = c("gender_3", "gender"),
+  "Country"             = c("country_3", "country"),
+  "Education"           = c("education_2", "education"),
+  "How diagnosed"       = "how_diagnosed",
+  "Relatives with ADHD" = "relatives_adhd",
+  "Other conditions"    = "other_conditions",
+  "Autism"              = "autism",
+  "Visibility"          = "other_visibility",
+  "PF vs IF knowledge"  = "pf_if_knowledge"
+)
+
+for (label in names(categorical_vars)) {
+  cat("=======", label, "=======", "\n\n")
+  for (v in categorical_vars[[label]]) {
+    print(cat_summary(obs_df, !!rlang::sym(v)))
+  }
+  cat("\n\n")
+}
+```
+
+### 1.4  What is ADHD summary
+
+```{r what-is-adhd-df}
+what_is_adhd_long <- obs_df %>%
+  select(ResponseId, what_is_adhd) %>%
+  filter(!is.na(what_is_adhd)) %>%
+  mutate(what_is_adhd = as.character(what_is_adhd)) %>%
+  separate_rows(what_is_adhd, sep = "") %>%
+  filter(what_is_adhd != "") %>%
+  mutate(
+    what_is_adhd = case_match(
+      what_is_adhd,
+      "1" ~ "disability",
+      "2" ~ "health_condition",
+      "3" ~ "other",
+      .default = what_is_adhd
+    )
+  )
+
+what_is_adhd_long %>%
+  distinct(ResponseId, what_is_adhd) %>%
+  count(what_is_adhd) %>%
+  mutate(percent = round(100 * n / n_distinct(obs_df$ResponseId), 2))
+
+what_is_adhd_long %>%
+  group_by(ResponseId) %>%
+  summarise(combo = paste(sort(unique(what_is_adhd)), collapse = " + ")) %>%
+  count(combo) %>%
+  mutate(percent = round(100 * n / sum(n), 2)) %>%
+  arrange(desc(n))
+```
+
+### 1.5 What is ADHD stratified
+
+```{r what-is-adhd-strarified}
+strat_vars <- c("gender", "education", "country_3", "how_diagnosed",
+                 "other_conditions", "autism")
+
+# Attach the stratifying variables to the long-format data
+what_is_adhd_long_strat <- what_is_adhd_long %>%
+  left_join(obs_df %>% select(ResponseId, all_of(strat_vars)), by = "ResponseId")
+
+# Category (disability / health_condition / other) % within each level
+stratify_category_table <- function(data, strat_var) {
+  data %>%
+    distinct(ResponseId, what_is_adhd, .data[[strat_var]]) %>%
+    filter(!is.na(.data[[strat_var]])) %>%
+    group_by(.data[[strat_var]]) %>%
+    mutate(n_group = n_distinct(ResponseId)) %>%
+    group_by(.data[[strat_var]], what_is_adhd) %>%
+    summarise(n = n_distinct(ResponseId), n_group = first(n_group), .groups = "drop") %>%
+    mutate(percent = round(100 * n / n_group, 2)) %>%
+    rename(stratum_level = all_of(strat_var)) %>%
+    mutate(stratum_variable = strat_var) %>%
+    relocate(stratum_variable, stratum_level) %>%
+    arrange(stratum_level, desc(n))
+}
+
+what_is_adhd_by_strata <- map_dfr(
+  strat_vars,
+  ~ stratify_category_table(what_is_adhd_long_strat, .x)
+)
+
+# Combo (e.g. "disability + health_condition") % within each level
+stratify_combo_table <- function(data, strat_var) {
+  data %>%
+    filter(!is.na(.data[[strat_var]])) %>%
+    group_by(ResponseId, .data[[strat_var]]) %>%
+    summarise(combo = paste(sort(unique(what_is_adhd)), collapse = " + "),
+              .groups = "drop") %>%
+    group_by(.data[[strat_var]]) %>%
+    mutate(n_group = n_distinct(ResponseId)) %>%
+    count(.data[[strat_var]], combo, n_group, name = "n") %>%
+    mutate(percent = round(100 * n / n_group, 2)) %>%
+    rename(stratum_level = all_of(strat_var)) %>%
+    mutate(stratum_variable = strat_var) %>%
+    relocate(stratum_variable, stratum_level) %>%
+    arrange(stratum_level, desc(n))
+}
+
+what_is_adhd_combo_by_strata <- map_dfr(
+  strat_vars,
+  ~ stratify_combo_table(what_is_adhd_long_strat, .x)
+)
+
+# Wide version for easier reading (one row per stratum level)
+what_is_adhd_by_strata_wide <- what_is_adhd_by_strata %>%
+  select(stratum_variable, stratum_level, what_is_adhd, percent) %>%
+  pivot_wider(names_from = what_is_adhd, values_from = percent)
+
+View(what_is_adhd_by_strata_wide)
+```
+
+## 2. Disability identity McDonald's omega
+
+```{r di-omega}
+identity_items <- obs_df %>%
+  dplyr::select(disability_identity_1:disability_identity_8)
+
+# Missing values per item
+colSums(is.na(identity_items))
+
+# Number of complete cases across all identity items
+sum(complete.cases(identity_items))
+
+# Total number of participants
+nrow(identity_items)
+
+identity_items_complete <- identity_items %>%
+  tidyr::drop_na()
+
+omega_result_2 <- psych::omega(
+  identity_items_complete,
+  nfactors = 1,
+  poly = FALSE
+)
+
+omega_result_2
+```
+
+## 3. Implicit preferences across difference conditions
+
+```{r implicit-preferences}
+# Preference variables
+implicit_pref_vars <- c("dyslexia_pref", "autism_pref", "diabetes_pref", 
+                        "depression_pref", "paraplegia_pref", "blind_pref")  
+
+# Compute counts and percentages
+implicit_pref_summary <- obs_df %>%
+  select(ResponseId, all_of(implicit_pref_vars)) %>%
+  pivot_longer(cols = all_of(implicit_pref_vars),
+               names_to = "domain",
+               values_to = "preference") %>%
+  mutate(preference = as.factor(preference)) %>%
+  group_by(domain, preference) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  group_by(domain) %>%
+  mutate(percent = round(100 * count / sum(count), 1)) %>%
+  ungroup() %>%
+  arrange(domain, desc(percent))
+
+# View summary
+implicit_pref_summary
+```
+
+### 3.1 Graph implicit preferences summary
+
+```{r graph-implicit-prefs}
+implicit_pref_summary %>%
+  mutate(
+    domain = factor(
+      domain,
+      levels = c(
+        "dyslexia_pref",
+        "autism_pref",
+        "diabetes_pref",
+        "depression_pref",
+        "paraplegia_pref",
+        "blind_pref"
+      ),
+      labels = c(
+        "Dyslexia",
+        "Autism",
+        "Diabetes",
+        "Depression",
+        "Paraplegia",
+        "Blindness"
+      )
+    ),
+    preference = factor(
+      preference,
+      levels = c("PF", "IF")
+    )
+  ) %>%
+  ggplot(
+    aes(
+      x = domain,
+      y = percent,
+      fill = preference
+    )
+  ) +
+  geom_col(
+    position = position_dodge(width = 0.85),
+    width = 0.7
+  ) +
+  geom_text(
+    aes(label = paste0(sprintf("%.0f", percent), "%")),
+    position = position_dodge(width = 0.85),
+    vjust = -0.3,
+    size = 4.0
+  ) +
+  scale_y_continuous(
+    labels = scales::label_percent(scale = 1),
+    limits = c(0, 105),
+    breaks = seq(0, 100, 20)
+  ) +
+  scale_fill_manual(
+    values = c(
+      "PF" = "#2F8FCC",
+      "IF" = "#FFB000"
+    ),
+    labels = c(
+      "PF" = "Person-first",
+      "IF" = "Identity-first"
+    )
+  ) +
+  labs(
+    x = "",
+    y = "Percentage",
+    fill = ""
+  ) +
+  theme_minimal(
+    base_size = 16
+  ) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "bottom",
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 12),
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1,
+      size = 12
+    )
+  )
+
+ggsave("implict_prefs_plot.png", height = 7, width = 10, units = "in", dpi = 800)
+```
+
+## 4.Tables for reporting
+
+### 4.1 Continuous
+
+```{r continuous-summary}
+# Continuous summary function
+continuous_summary <- function(df, vars) {
+  df %>%
+    select(all_of(vars)) %>%
+    summarise(across(everything(),
+                     list(
+                       n = ~sum(!is.na(.)),
+                       missing = ~sum(is.na(.)),
+                       mean = ~mean(., na.rm = TRUE),
+                       sd = ~sd(., na.rm = TRUE),
+                       median = ~median(., na.rm = TRUE),
+                       min = ~min(., na.rm = TRUE),
+                       max = ~max(., na.rm = TRUE)
+                     ),
+                     .names = "{col}_{fn}")) %>%
+    pivot_longer(
+      everything(),
+      names_to = c("Variable", "Statistic"),
+      names_pattern = "^(.*)_(.*)$",
+      values_to = "Value") %>%
+    
+    pivot_wider(names_from = Statistic, values_from = Value) %>%
+    mutate(
+      `Mean ± SD` = paste0(round(mean, 2), " ± ", round(sd, 2)),
+      `(Min–Max)` = paste0("(", min, "–", max, ")")
+    ) %>%
+    select(Variable, n, `(Min–Max)`, `Mean ± SD`)
+}
+
+cont_vars <- c("age", "age_diagnosed", "disability_identity_total")
+
+continuous_table <- continuous_summary(obs_df, cont_vars)
+continuous_table
+
+# Save table
+write.csv(continuous_table, "continuous_descriptives.csv", row.names = FALSE)
+```
+
+### 4.2 Categorical
+
+```{r categorical-summary}
+# Summary function
+categorical_summary <- function(df, vars) {
+  df %>%
+    select(all_of(vars)) %>%
+    mutate(across(everything(), as.character)) %>%
+    pivot_longer(
+      cols = everything(),
+      names_to = "Variable",
+      values_to = "Value"
+    ) %>%
+    group_by(Variable, Value, .drop = FALSE) %>%
+    summarise(count = sum(!is.na(Value)), .groups = "drop") %>%
+    group_by(Variable) %>%
+    mutate(percent = round(100 * count / sum(count), 1)) %>%
+    ungroup() %>%
+    arrange(Variable, desc(count))
+}
+
+# ADHD language preference (PF / IF / Both), broken down within
+# each level of each categorical variable — works for own_adhd,
+# other_adhd, or third_party_adhd
+adhd_pref_by_category <- function(df, vars, pref_var = "own_adhd") {
+  df %>%
+    select(all_of(vars), all_of(pref_var)) %>%
+    mutate(across(everything(), as.character)) %>%
+    pivot_longer(
+      cols = all_of(vars),
+      names_to = "Variable",
+      values_to = "Value"
+    ) %>%
+    filter(!is.na(Value), !is.na(.data[[pref_var]])) %>%
+    count(Variable, Value, pref = .data[[pref_var]]) %>%
+    group_by(Variable, Value) %>%
+    mutate(percent = round(100 * n / sum(n), 1)) %>%
+    ungroup() %>%
+    select(-n) %>%
+    pivot_wider(
+      names_from = pref,
+      values_from = percent,
+      values_fill = 0,
+      names_prefix = paste0("pct_", pref_var, "_")
+    ) %>%
+    arrange(Variable, Value)
+}
+
+cat_vars <- c("gender", "country_3", "education", "how_diagnosed", 
+              "relatives_adhd", "other_conditions", "autism", 
+              "other_visibility")
+
+categorical_table      <- categorical_summary(obs_df, cat_vars)
+own_adhd_table         <- adhd_pref_by_category(obs_df, cat_vars, pref_var = "own_adhd")
+other_adhd_table       <- adhd_pref_by_category(obs_df, cat_vars, pref_var = "other_adhd")
+third_party_adhd_table <- adhd_pref_by_category(obs_df, cat_vars, pref_var = "third_party_adhd")
+
+# Custom variable order for display
+var_order <- c("gender", "country_3", "education", "how_diagnosed",
+               "other_conditions", "autism", "relatives_adhd", "other_visibility")
+
+# Join into one combined table, in the specified order
+combined_table <- categorical_table %>%
+  rename(overall_percent = percent) %>%
+  left_join(own_adhd_table, by = c("Variable", "Value")) %>%
+  left_join(other_adhd_table, by = c("Variable", "Value")) %>%
+  left_join(third_party_adhd_table, by = c("Variable", "Value")) %>%
+  mutate(Variable = factor(Variable, levels = var_order)) %>%
+  arrange(Variable, desc(count)) %>%
+  mutate(Variable = as.character(Variable))
+combined_table
+
+# Save
+write_csv(combined_table, "categorical_descriptives_with_adhd_prefs.csv")
+```

@@ -1,0 +1,2547 @@
+---
+title: "ADHD language main analysis"
+author: "Emily Friedel"
+date: "`r Sys.Date()`"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Setup
+
+### Load libraries
+
+```{r libraries}
+library(tidyverse)
+library(ggplot2)
+library(mice)
+library(nnet)
+library(VIM)
+library(car)
+library(mitools)
+library(lme4)
+library(emmeans)
+library(robustlmm)
+library(rstatix)
+library(splines)
+library(here)
+```
+
+### Import saved imputed dfs
+
+```{r import-imp-dfs}
+obs_df <- read_csv(here("adhd_language_clean.csv"))
+imp_dfs <- readRDS(here("imp_dfs.rds"))
+```
+
+### Initial checks
+
+```{r initial-checks}
+length(imp_dfs)
+sapply(imp_dfs, nrow) |> unique()
+colnames(imp_dfs[[1]])
+```
+
+## 1. ADHD language preference comparisons by context
+
+```{r adhd-preferences}
+adhd_vars <- c("own_adhd", "other_adhd", "third_party_adhd")
+
+pref_summary <- obs_df %>%
+  select(ResponseId, all_of(adhd_vars)) %>%
+  pivot_longer(
+    cols = all_of(adhd_vars),
+    names_to = "domain",
+    values_to = "preference"
+  ) %>%
+  filter(!is.na(preference)) %>%
+  mutate(preference = as.factor(preference)) %>%
+  group_by(domain, preference) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  group_by(domain) %>%
+  mutate(percent = round(100 * count / sum(count), 1)) %>%
+  ungroup() %>%
+  arrange(domain, desc(percent))
+
+pref_summary
+```
+
+### 1.2 Graph ADHD preferences
+
+```{r graph-adhd-prefs}
+
+plot_data <- pref_summary %>%
+  mutate(
+    preference = factor(
+      preference,
+      levels = c("PF", "IF", "both")
+    ),
+    domain = factor(
+      domain,
+      levels = c(
+        "own_adhd",
+        "other_adhd",
+        "third_party_adhd"
+      ),
+      labels = stringr::str_wrap(
+        c(
+          "Self-reference",
+          "Another's ADHD",
+          "Others referring to the person's own ADHD"
+        ),
+        width = 14
+      )
+    )
+  )
+
+ggplot(
+  plot_data,
+  aes(
+    x = domain,
+    y = percent / 100,
+    fill = preference
+  )
+) +
+  geom_col(
+    position = position_dodge(width = 0.8),
+    width = 0.7
+  ) +
+  geom_text(
+    aes(
+      label = paste0(round(percent, 1), "%")
+    ),
+    position = position_dodge(width = 0.8),
+    vjust = -0.4,
+    size = 3
+  ) +
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 1),
+    limits = c(0, 1.05),
+    breaks = seq(0, 1, 0.2),
+    expand = expansion(mult = c(0, 0.02))
+  ) +
+  scale_fill_manual(
+  values = c(
+    "PF"   = "#1b9e77",  # teal green
+    "IF"   = "#d95f02",  # orange
+    "both" = "#7570b3"   # purple
+  ),
+    labels = c(
+      "PF" = "Person-first",
+      "IF" = "Identity-first",
+      "both" = "Both"
+    )
+  ) +
+  labs(
+    x = "Context",
+    y = "Percentage",
+    fill = "Preference"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    axis.text.x = element_text(size = 10.5, lineheight = 0.9, margin = margin(t = 6)),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    legend.position = "bottom"
+  )
+```
+
+### 1.3 Test differences in preference percentages
+
+```{r adhd-prefs-diffs}
+# Define the three preference categories
+adhd_vars <- c(
+  "own_adhd",
+  "other_adhd",
+  "third_party_adhd"
+)
+
+preference_levels <- c("PF", "IF", "both")
+
+# Run omnibus goodness-of-fit tests#
+# Tests whether PF, IF and both occur in equal proportions
+# (1/3, 1/3, 1/3) within each context.
+omnibus_results <- bind_rows(
+  
+  lapply(adhd_vars, function(var) {
+    
+    df_sub <- obs_df %>%
+      filter(!is.na(.data[[var]])) %>%
+      mutate(
+        preference = factor(
+          .data[[var]],
+          levels = preference_levels
+        )
+      )
+    
+    # Observed counts
+    counts <- table(
+      df_sub$preference
+    )
+    
+    N <- sum(counts)
+    
+    # Chi-square goodness-of-fit test
+    chi <- chisq.test(
+      counts,
+      p = rep(1 / 3, 3)
+    )
+    
+    # Cohen's w
+    cohen_w <- sqrt(
+      as.numeric(chi$statistic) / N
+    )
+    
+    tibble(
+      variable = var,
+      
+      PF = as.numeric(counts["PF"]),
+      IF = as.numeric(counts["IF"]),
+      both = as.numeric(counts["both"]),
+      
+      PF_percent =
+        100 * as.numeric(counts["PF"]) / N,
+      
+      IF_percent =
+        100 * as.numeric(counts["IF"]) / N,
+      
+      both_percent =
+        100 * as.numeric(counts["both"]) / N,
+      
+      N = N,
+      
+      chi_stat =
+        as.numeric(chi$statistic),
+      
+      df =
+        as.numeric(chi$parameter),
+      
+      p_value =
+        chi$p.value,
+      
+      cohen_w =
+        cohen_w
+    )
+  })
+)
+
+# Apply BH/FDR correction across the three omnibus tests
+omnibus_results <- omnibus_results %>%
+  mutate(
+    p_fdr = p.adjust(
+      p_value,
+      method = "BH"
+    ),
+    
+    chi_stat = round(
+      chi_stat, 3
+    ),
+    
+    PF_percent = round(
+      PF_percent, 1
+    ),
+    
+    IF_percent = round(
+      IF_percent, 1
+    ),
+    
+    both_percent = round(
+      both_percent, 1
+    ),
+    
+    cohen_w = round(
+      cohen_w, 3
+    )
+  )
+
+
+# View omnibus results
+omnibus_results
+
+
+# Identify contexts with FDR-significant omnibus tests
+significant_vars <- omnibus_results %>%
+  filter(p_fdr < .05) %>%
+  pull(variable)
+
+# Pairwise exact binomial tests for proportions
+run_pairwise <- function(df, var) {
+  
+  # Get counts for all three categories
+  counts <- table(
+    factor(
+      df[[var]],
+      levels = preference_levels
+    )
+  )
+  
+  # Define pairwise comparisons
+  contrasts <- list(
+    c("PF", "IF"),
+    c("PF", "both"),
+    c("IF", "both")
+  )
+  
+  # Run each pairwise comparison
+  results <- lapply(
+    contrasts,
+    function(pair) {
+      
+      level1 <- pair[1]
+      level2 <- pair[2]
+      
+      n1 <- as.numeric(
+        counts[level1]
+      )
+      
+      n2 <- as.numeric(
+        counts[level2]
+      )
+      
+      N_pair <- n1 + n2
+      
+      # Observed proportions
+      p1 <- n1 / N_pair
+      p2 <- n2 / N_pair
+      
+      # Exact one-sample binomial test against H0: p1 = 0.5
+      # (correct here because p1 and p2 are complementary proportions
+      # from the same sample, not two independent samples)
+      test <- binom.test(
+        n1,
+        N_pair,
+        p = 0.5
+      )
+      
+      p_value <- test$p.value
+      
+     
+      # Cohen's h for a single proportion against the 0.5 null (one-sample h)
+      cohen_h <- abs(2 * asin(sqrt(p1)) - 2 * asin(sqrt(0.5)))
+      
+      # Return results
+      tibble(
+        
+        variable = var,
+        
+        contrast = paste(
+          level1,
+          "vs",
+          level2
+        ),
+        
+        count_1 = n1,
+        count_2 = n2,
+        
+        percent_1 = 100 * p1,
+        percent_2 = 100 * p2,
+        
+        p_value = p_value,
+        
+        cohen_h = cohen_h
+      )
+    }
+  )
+  
+  
+  bind_rows(results)
+}
+
+# Run pairwise tests only for significant omnibus tests
+pairwise_results <- bind_rows(
+  
+  lapply(
+    significant_vars,
+    function(var) {
+      
+      df_sub <- obs_df %>%
+        filter(
+          !is.na(.data[[var]])
+        )
+      
+      run_pairwise(
+        df_sub,
+        var
+      )
+    }
+  )
+)
+
+
+# Apply BH/FDR correction within each context
+pairwise_results <- pairwise_results %>%
+  group_by(variable) %>%
+  mutate(
+    p_fdr = p.adjust(p_value, method = "BH")
+  ) %>%
+  ungroup() %>%
+  mutate(
+    percent_1 = round(percent_1, 1),
+    percent_2 = round(percent_2, 1),
+    cohen_h   = round(cohen_h, 2),
+
+    # Format for display; leave the underlying numbers unrounded
+    p_value_fmt = ifelse(p_value < .001, "< .001", sub("^0", "", sprintf("%.3f", p_value))),
+    p_fdr_fmt   = ifelse(p_fdr   < .001, "< .001", sub("^0", "", sprintf("%.3f", p_fdr)))
+  )
+
+pairwise_results
+```
+
+## 3. Predictors of ADHD language preferences
+
+### 3.1 Run multinomial logistic regression pooling using Rubin's rules
+
+```{r mulinom-log-regression-no-splines}
+# Helper to log issues
+log_issue <- function(log, outcome, imputation, stage, issue, detail = NA_character_) {
+  bind_rows(
+    log,
+    data.frame(
+      outcome    = outcome,
+      imputation = imputation,
+      stage      = stage,
+      issue      = issue,
+      detail     = detail,
+      stringsAsFactors = FALSE
+    )
+  )
+}
+
+# Pooled multinomial logistic regression (linear terms, no splines)
+n_imps <- length(imp_dfs)
+
+results_list_linear    <- list()
+convergence_log_linear <- list()
+
+issues_log_main <- data.frame(
+  outcome = character(), imputation = integer(), stage = character(),
+  issue = character(), detail = character(), stringsAsFactors = FALSE
+)
+
+
+for (outcome in adhd_vars) {
+  
+  coef_list  <- vector("list", n_imps)
+  se_list    <- vector("list", n_imps)
+  df_com_vec <- rep(NA_real_, n_imps)
+  conv_flags <- rep(FALSE, n_imps)
+  
+# Model formula
+  model_formula <- as.formula(
+    paste0(
+      outcome,
+      " ~ autism + disability_identity_c + age_c + gender_3 + education_2 + country_3"
+    )
+  )
+  
+# Fit model in each imputed dataset
+  for (i in seq_len(n_imps)) {
+    
+    df_sub <- imp_dfs[[i]]
+    
+    df_sub[[outcome]] <- factor(
+      df_sub[[outcome]],
+      levels = c("PF", "IF", "both")
+    )
+    
+    # Enforce identical factor level order across all imputations
+    gender_ref  <- setdiff(levels(factor(df_sub$gender_3)),    c("male", "other"))
+    country_ref <- setdiff(levels(factor(df_sub$country_3)),   c("UK", "Other"))
+    edu_ref     <- setdiff(levels(factor(df_sub$education_2)), "university")
+    
+    df_sub$gender_3    <- factor(df_sub$gender_3,    levels = c(gender_ref,  "male", "other"))
+    df_sub$country_3   <- factor(df_sub$country_3,   levels = c(country_ref, "UK", "Other"))
+    df_sub$education_2 <- factor(df_sub$education_2, levels = c(edu_ref,     "university"))
+    
+    
+    # Check that all outcome levels are present and non-sparse
+    lvl_counts   <- table(df_sub[[outcome]])
+    missing_lvls <- setdiff(c("PF", "IF", "both"), names(lvl_counts))
+    sparse_lvls  <- names(lvl_counts)[lvl_counts < 5]
+    
+    if (length(missing_lvls) > 0 || length(sparse_lvls) > 0) {
+      
+      detail <- trimws(paste0(
+        if (length(missing_lvls) > 0)
+          sprintf("missing level(s): %s. ", paste(missing_lvls, collapse = ", ")),
+        if (length(sparse_lvls) > 0)
+          sprintf(
+            "level(s) with n < 5: %s.",
+            paste(sprintf("%s (n=%d)", sparse_lvls, lvl_counts[sparse_lvls]), collapse = ", ")
+          )
+      ))
+      
+      issues_log_main <- log_issue(
+        issues_log_main, outcome, i, "outcome_check", "sparse_or_missing_level", detail
+      )
+      
+      next
+    }
+    
+    
+    # Fit multinomial model
+    fit_result <- tryCatch(
+      list(
+        status  = "ok",
+        fit     = multinom(model_formula, data = df_sub, trace = FALSE, maxit = 300),
+        message = NA_character_
+      ),
+      error   = function(e) list(status = "fit_error",   fit = NULL, message = conditionMessage(e)),
+      warning = function(w) list(status = "fit_warning", fit = NULL, message = conditionMessage(w))
+    )
+    
+    if (fit_result$status != "ok") {
+      
+      issues_log_main <- log_issue(
+        issues_log_main, outcome, i, "model_fit", fit_result$status,
+        sprintf("n = %d rows. %s", nrow(df_sub), fit_result$message)
+      )
+      
+      next
+    }
+    
+    fit <- fit_result$fit
+    
+    
+    # Check convergence (multinom() fits via optim(); 0 = converged)
+    converged <- isTRUE(fit$convergence == 0)
+    
+    if (!converged) {
+      
+      conv_detail <- if (identical(fit$convergence, 1)) {
+        "hit the iteration limit (maxit = 300) without converging - consider raising maxit or simplifying the model"
+      } else {
+        sprintf("optim() returned convergence code %s (see ?optim for its meaning)", fit$convergence)
+      }
+      
+      issues_log_main <- log_issue(
+        issues_log_main, outcome, i, "convergence", "non_convergence", conv_detail
+      )
+      
+      next
+    }
+    
+    
+    # Guard against a near-singular Hessian
+    se_fit <- summary(fit)$standard.errors
+    
+    if (any(!is.finite(se_fit))) {
+      
+      issues_log_main <- log_issue(
+        issues_log_main, outcome, i, "model_fit", "unstable_se",
+        "standard.errors contained NaN/Inf (near-singular Hessian) - treated as a failed fit"
+      )
+      
+      next
+    }
+    
+    
+    # Store coefficients and SEs
+    coef_list[[i]] <- coef(fit)
+    se_list[[i]]   <- se_fit
+    
+    # Complete-data degrees of freedom
+    df_com_vec[i] <- nrow(df_sub) - fit$edf
+    
+    conv_flags[i] <- TRUE
+  }
+  
+
+# Record convergence
+  convergence_log_linear[[outcome]] <- conv_flags
+  
+  valid_idx <- which(conv_flags)
+  
+  
+  if (length(valid_idx) < n_imps) {
+    
+    reason_counts <- issues_log_main %>%
+      filter(outcome == !!outcome) %>%
+      count(issue, name = "n")
+    
+    reason_txt <- paste(sprintf("%s=%d", reason_counts$issue, reason_counts$n), collapse = ", ")
+    
+    message(sprintf(
+      "[%s] pooling across %d/%d imputations (dropped - %s). Full detail in issues_log_main.",
+      outcome, length(valid_idx), n_imps, reason_txt
+    ))
+  }
+  
+  
+  if (length(valid_idx) < 2) {
+    
+    reason_counts <- issues_log_main %>%
+      filter(outcome == !!outcome) %>%
+      count(issue, name = "n")
+    
+    reason_txt <- paste(sprintf("%s=%d", reason_counts$issue, reason_counts$n), collapse = ", ")
+    
+    warning(sprintf(
+      "[%s] only %d/%d imputations usable (need >= 2) - outcome skipped entirely from pooled results. Breakdown - %s.",
+      outcome, length(valid_idx), n_imps, reason_txt
+    ))
+    
+    next
+  }
+  
+  
+  coef_valid <- coef_list[valid_idx]
+  se_valid   <- se_list[valid_idx]
+  
+  df_com_avg <- mean(
+    df_com_vec[valid_idx]
+  )
+  
+  m <- length(valid_idx)
+  
+  
+# Rubin's rules + Barnard-Rubin degrees of freedom
+  pooled_rows <- lapply(
+    
+    seq_len(nrow(coef_valid[[1]])),
+    
+    function(r) {
+      
+      Q_i <- sapply(
+        coef_valid,
+        function(x) x[r, ]
+      )
+      
+      SE_i <- sapply(
+        se_valid,
+        function(x) x[r, ]
+      )
+      
+      
+      # Pooled coefficient
+      Q_bar <- rowMeans(Q_i)
+      
+      
+      # Within-imputation variance
+      U_bar <- rowMeans(
+        SE_i^2
+      )
+      
+      
+      # Between-imputation variance
+      B <- apply(
+        Q_i,
+        1,
+        stats::var
+      )
+      
+      
+      # Total variance
+      T_var <- U_bar +
+        (1 + 1 / m) * B
+      
+      SE_pooled <- sqrt(
+        T_var
+      )
+      
+      # Rubin degrees of freedom
+      df_old <- (m - 1) *
+        (
+          1 +
+            U_bar /
+            ((1 + 1 / m) * B)
+        )^2
+      
+      
+      # Barnard & Rubin adjustment
+      lambda <- (
+        (1 + 1 / m) * B
+      ) / T_var
+      
+      df_obs <- (
+        (df_com_avg + 1) /
+          (df_com_avg + 3)
+      ) *
+        df_com_avg *
+        (1 - lambda)
+      
+      
+      df_rubin <- 1 /
+        (
+          1 / df_old +
+            1 / df_obs
+        )
+      
+      # Test statistics and p-values
+      t_vals <- Q_bar /
+        SE_pooled
+      
+      p_vals <- 2 *
+        pt(
+          abs(t_vals),
+          df = df_rubin,
+          lower.tail = FALSE
+        )
+
+      # 95% confidence intervals on log-odds scale
+      lower_95 <- Q_bar -
+        qt(
+          0.975,
+          df_rubin
+        ) *
+        SE_pooled
+      
+      upper_95 <- Q_bar +
+        qt(
+          0.975,
+          df_rubin
+        ) *
+        SE_pooled
+
+      # Exponentiate to obtain ORs
+      OR <- exp(
+        Q_bar
+      )
+      
+      OR_lower_95 <- exp(
+        lower_95
+      )
+      
+      OR_upper_95 <- exp(
+        upper_95
+      )
+      
+      
+      # Return pooled results
+      data.frame(
+        
+        outcome = outcome,
+        
+        contrast = rownames(
+          coef_valid[[1]]
+        )[r],
+        
+        term = names(
+          Q_bar
+        ),
+        
+        n_imps_used = m,
+        
+        estimate = Q_bar,
+        std.error = SE_pooled,
+        statistic = t_vals,
+        df = df_rubin,
+        
+        p.value = p_vals,
+        
+        lower_95 = lower_95,
+        upper_95 = upper_95,
+        
+        OR = OR,
+        OR_lower_95 = OR_lower_95,
+        OR_upper_95 = OR_upper_95,
+        
+        row.names = NULL
+      )
+    }
+  )
+  
+  
+  results_list_linear[[outcome]] <- bind_rows(
+    pooled_rows
+  )
+}
+
+
+
+# Combine all outcomes
+final_results_linear <- bind_rows(
+  results_list_linear
+)
+
+# Benjamini-Hochberg FDR correction
+final_results_linear <- final_results_linear %>%
+  mutate(
+    p.fdr = NA_real_
+  )
+
+substantive_idx_linear <- (
+  final_results_linear$term != "(Intercept)"
+)
+
+
+final_results_linear$p.fdr[
+  substantive_idx_linear
+] <- p.adjust(
+  final_results_linear$p.value[
+    substantive_idx_linear
+  ],
+  method = "BH"
+)
+
+# Results table
+logistic_regression_final_results_linear <- final_results_linear %>%
+  
+  # Remove intercepts
+  filter(
+    term != "(Intercept)"
+  ) %>%
+  
+  # Create readable predictor names
+  mutate(
+    
+    term = case_when(
+      
+      term == "autismY" ~
+        "Autism",
+      
+      term == "disability_identity_c" ~
+        "Disability identity",
+      
+      term == "age_c" ~
+        "Age",
+      
+      term == "gender_3male" ~
+        "Gender: male",
+      
+      term == "gender_3other" ~
+        "Gender: other",
+      
+      term == "education_2university" ~
+        "Education: university",
+      
+      term == "country_3UK" ~
+        "Country: UK",
+      
+      term == "country_3Other" ~
+        "Country: other",
+      
+      TRUE ~ term
+    ),
+    
+    outcome = case_when(
+      
+      outcome == "own_adhd" ~
+        "Self-reference",
+      
+      outcome == "other_adhd" ~
+        "Another's ADHD",
+      
+      outcome == "third_party_adhd" ~
+        "Others Referring to the person's own ADHD",
+      
+      TRUE ~ outcome
+    ),
+    
+    
+    # Add explicit reference category to contrast
+    contrast = case_when(
+      
+      contrast == "IF" ~
+        "IF vs PF",
+      
+      contrast == "both" ~
+        "Both vs PF",
+      
+      TRUE ~ contrast
+    ),
+    
+    
+    # Round effect estimates and CIs
+    OR = round(
+      OR,
+      2
+    ),
+    
+    OR_lower_95 = round(
+      OR_lower_95,
+      2
+    ),
+    
+    OR_upper_95 = round(
+      OR_upper_95,
+      2
+    ),
+    
+    
+    # Combine into a single bracketed 95% CI column
+    CI_95 = sprintf(
+      "[%.2f\u2013%.2f]",
+      OR_lower_95,
+      OR_upper_95
+    ),
+    
+    
+    # Round p-values to 3 decimal places, showing "< .001" for tiny values
+    p.fdr = round(
+      p.fdr,
+      3
+    ),
+    
+    p_FDR = ifelse(
+      p.fdr < .001,
+      "< .001",
+      sprintf("%.3f", p.fdr)
+    ),
+    
+    # Uncorrected p-value, formatted the same way
+    p_raw = ifelse(
+      p.value < .001,
+      "< .001",
+      sprintf("%.3f", p.value)
+    )
+    ) %>%
+  
+  
+  # Enforce manuscript row order
+  mutate(
+    
+    outcome = factor(
+      outcome,
+      levels = c(
+        "Self-reference",
+        "Another's ADHD",
+        "Others Referring to the person's own ADHD"
+      )
+    ),
+    
+    contrast = factor(
+      contrast,
+      levels = c(
+        "IF vs PF",
+        "Both vs PF"
+      )
+    ),
+    
+    term = factor(
+      term,
+      levels = c(
+        "Autism",
+        "Disability identity",
+        "Age",
+        "Gender: male",
+        "Gender: other",
+        "Education: university",
+        "Country: UK",
+        "Country: other"
+      )
+    )
+  ) %>%
+  
+  arrange(
+    outcome,
+    contrast,
+    term
+  ) %>%
+  
+  
+  # Select only manuscript-relevant columns
+    select(
+    Outcome = outcome,
+    Contrast = contrast,
+    Predictor = term,
+    OR = OR,
+    `95% CI` = CI_95,
+    `p` = p_raw,
+    `p (FDR)` = p_FDR
+  )
+
+
+# View table
+logistic_regression_final_results_linear
+
+# Full issue log
+issues_log_main
+
+# Convergence summary
+convergence_summary_linear <- data.frame(
+    outcome = adhd_vars,
+    n_imps_total = n_imps,
+    stringsAsFactors = FALSE
+  ) %>%
+  left_join(
+    issues_log_main %>% count(outcome, name = "n_dropped"),
+    by = "outcome"
+  ) %>%
+  mutate(
+    n_dropped = ifelse(is.na(n_dropped), 0, n_dropped),
+    n_used    = n_imps_total - n_dropped
+  )
+
+print(convergence_summary_linear)
+
+# Breakdown by reason, per outcome
+print(
+  issues_log_main %>% count(outcome, issue, name = "n")
+)
+
+if (nrow(issues_log_main) > 0) {
+  warning(sprintf(
+    "%d fitting issue(s) were logged while pooling the linear-terms model across %d outcome(s) - see issues_log_main (columns: outcome, imputation, stage, issue, detail) and convergence_summary_linear for the full picture.",
+    nrow(issues_log_main),
+    length(unique(issues_log_main$outcome))
+  ))
+}
+```
+
+### 3.2 Effect sizes per-1SD predictor change for continuous
+
+```{r effect-size-cont}
+# Per-SD odds ratios for the continuous predictors (age_c, disability_identity_c)
+pooled_sd <- function(var_name, imp_dfs) {
+  all_vals <- unlist(lapply(imp_dfs, function(df) df[[var_name]]))
+  sd(all_vals, na.rm = TRUE)
+}
+
+sd_age <- pooled_sd("age_c", imp_dfs)
+sd_disability_identity <- pooled_sd("disability_identity_c", imp_dfs)
+
+sd_lookup <- c(
+  age_c = sd_age,
+  disability_identity_c = sd_disability_identity
+)
+
+# Add per-SD OR + CI alongside the existing per-unit OR + CI
+final_results_linear <- final_results_linear %>%
+  mutate(
+    sd_ref = unname(sd_lookup[term]),
+    
+    OR_per_SD       = ifelse(!is.na(sd_ref), exp(estimate * sd_ref), NA_real_),
+    OR_per_SD_lower = ifelse(!is.na(sd_ref), exp(lower_95 * sd_ref), NA_real_),
+    OR_per_SD_upper = ifelse(!is.na(sd_ref), exp(upper_95 * sd_ref), NA_real_)
+  )
+
+logistic_regression_final_results_with_sd <- final_results_linear %>%
+  
+  filter(term != "(Intercept)") %>%
+  
+  mutate(
+    
+    term = case_when(
+      term == "autismY" ~ "Autism",
+      term == "disability_identity_c" ~ "Disability identity",
+      term == "age_c" ~ "Age",
+      term == "gender_3male" ~ "Gender: male",
+      term == "gender_3other" ~ "Gender: other",
+      term == "education_2university" ~ "Education: university",
+      term == "country_3UK" ~ "Country: UK",
+      term == "country_3Other" ~ "Country: other",
+      TRUE ~ term
+    ),
+    
+    outcome = case_when(
+      outcome == "own_adhd" ~ "Self-reference",
+      outcome == "other_adhd" ~ "Another's ADHD",
+      outcome == "third_party_adhd" ~ "Others Referring to the person's own ADHD",
+      TRUE ~ outcome
+    ),
+    
+    contrast = case_when(
+      contrast == "IF" ~ "IF vs PF",
+      contrast == "both" ~ "Both vs PF",
+      TRUE ~ contrast
+    ),
+    
+    OR          = round(OR, 2),
+    OR_lower_95 = round(OR_lower_95, 2),
+    OR_upper_95 = round(OR_upper_95, 2),
+    CI_95       = sprintf("[%.2f\u2013%.2f]", OR_lower_95, OR_upper_95),
+    
+    OR_per_SD       = round(OR_per_SD, 2),
+    OR_per_SD_lower = round(OR_per_SD_lower, 2),
+    OR_per_SD_upper = round(OR_per_SD_upper, 2),
+    CI_per_SD = ifelse(
+      is.na(OR_per_SD), NA_character_,
+      sprintf("[%.2f\u2013%.2f]", OR_per_SD_lower, OR_per_SD_upper)
+    ),
+    
+    p.fdr = round(p.fdr, 3),
+    p_FDR = ifelse(p.fdr < .001, "< .001", sprintf("%.3f", p.fdr))
+  ) %>%
+  
+  mutate(
+    outcome = factor(outcome, levels = c(
+      "Self-reference", "Another's ADHD", "Others Referring to the person's own ADHD"
+    )),
+    contrast = factor(contrast, levels = c("IF vs PF", "Both vs PF")),
+    term = factor(term, levels = c(
+      "Autism", "Disability identity", "Age", "Gender: male", "Gender: other",
+      "Education: university", "Country: UK", "Country: other"
+    ))
+  ) %>%
+  
+  arrange(outcome, contrast, term) %>%
+  
+  select(
+    Outcome = outcome,
+    Contrast = contrast,
+    Predictor = term,
+    OR = OR,
+    `95% CI` = CI_95,
+    `OR (per SD)` = OR_per_SD,
+    `95% CI (per SD)` = CI_per_SD,
+    `p ` = p_FDR
+  )
+
+logistic_regression_final_results_with_sd
+```
+
+### 3.3 Run multinomial logistic regression (interaction) pooling using Rubin's rules
+
+```{r mulinom-log-regression-interact}
+# Helper to log issues
+log_issue <- function(log, outcome, imputation, stage, issue, detail = NA_character_) {
+  bind_rows(
+    log,
+    data.frame(
+      outcome    = outcome,
+      imputation = imputation,
+      stage      = stage,
+      issue      = issue,
+      detail     = detail,
+      stringsAsFactors = FALSE
+    )
+  )
+}
+
+# Pooled multinomial logistic regression (linear terms + Autism × disability identity interaction)
+n_imps <- length(imp_dfs)
+
+results_list_interaction    <- list()
+convergence_log_interaction <- list()
+
+issues_log_interaction <- data.frame(
+  outcome = character(), imputation = integer(), stage = character(),
+  issue = character(), detail = character(), stringsAsFactors = FALSE
+)
+
+
+for (outcome in adhd_vars) {
+  
+  coef_list  <- vector("list", n_imps)
+  se_list    <- vector("list", n_imps)
+  df_com_vec <- rep(NA_real_, n_imps)
+  conv_flags <- rep(FALSE, n_imps)
+  
+# Model formula
+  model_formula <- as.formula(
+    paste0(
+      outcome,
+      " ~ autism * disability_identity_c + age_c + gender_3 + education_2 + country_3"
+    )
+  )
+  
+# Fit model in each imputed dataset
+  for (i in seq_len(n_imps)) {
+    
+    df_sub <- imp_dfs[[i]]
+    
+    df_sub[[outcome]] <- factor(
+      df_sub[[outcome]],
+      levels = c("PF", "IF", "both")
+    )
+    
+    # Enforce identical factor level order across all imputations
+    gender_ref  <- setdiff(levels(factor(df_sub$gender_3)),    c("male", "other"))
+    country_ref <- setdiff(levels(factor(df_sub$country_3)),   c("UK", "Other"))
+    edu_ref     <- setdiff(levels(factor(df_sub$education_2)), "university")
+    
+    df_sub$gender_3    <- factor(df_sub$gender_3,    levels = c(gender_ref,  "male", "other"))
+    df_sub$country_3   <- factor(df_sub$country_3,   levels = c(country_ref, "UK", "Other"))
+    df_sub$education_2 <- factor(df_sub$education_2, levels = c(edu_ref,     "university"))
+    
+    
+    # Check that all outcome levels are present and non-sparse
+    lvl_counts   <- table(df_sub[[outcome]])
+    missing_lvls <- setdiff(c("PF", "IF", "both"), names(lvl_counts))
+    sparse_lvls  <- names(lvl_counts)[lvl_counts < 5]
+    
+    if (length(missing_lvls) > 0 || length(sparse_lvls) > 0) {
+      
+      detail <- trimws(paste0(
+        if (length(missing_lvls) > 0)
+          sprintf("missing level(s): %s. ", paste(missing_lvls, collapse = ", ")),
+        if (length(sparse_lvls) > 0)
+          sprintf(
+            "level(s) with n < 5: %s.",
+            paste(sprintf("%s (n=%d)", sparse_lvls, lvl_counts[sparse_lvls]), collapse = ", ")
+          )
+      ))
+      
+      issues_log_interaction <- log_issue(
+        issues_log_interaction, outcome, i, "outcome_check", "sparse_or_missing_level", detail
+      )
+      
+      next
+    }
+    
+    
+    # Fit multinomial model
+    fit_result <- tryCatch(
+      list(
+        status  = "ok",
+        fit     = multinom(model_formula, data = df_sub, trace = FALSE, maxit = 300),
+        message = NA_character_
+      ),
+      error   = function(e) list(status = "fit_error",   fit = NULL, message = conditionMessage(e)),
+      warning = function(w) list(status = "fit_warning", fit = NULL, message = conditionMessage(w))
+    )
+    
+    if (fit_result$status != "ok") {
+      
+      issues_log_interaction <- log_issue(
+        issues_log_interaction, outcome, i, "model_fit", fit_result$status,
+        sprintf("n = %d rows. %s", nrow(df_sub), fit_result$message)
+      )
+      
+      next
+    }
+    
+    fit <- fit_result$fit
+    
+    
+    # Check convergence (multinom() fits via optim(); 0 = converged)
+    converged <- isTRUE(fit$convergence == 0)
+    
+    if (!converged) {
+      
+      conv_detail <- if (identical(fit$convergence, 1)) {
+        "hit the iteration limit (maxit = 300) without converging - consider raising maxit or simplifying the model"
+      } else {
+        sprintf("optim() returned convergence code %s (see ?optim for its meaning)", fit$convergence)
+      }
+      
+      issues_log_interaction <- log_issue(
+        issues_log_interaction, outcome, i, "convergence", "non_convergence", conv_detail
+      )
+      
+      next
+    }
+    
+    
+    # Guard against a near-singular Hessian
+    se_fit <- summary(fit)$standard.errors
+    
+    if (any(!is.finite(se_fit))) {
+      
+      issues_log_interaction <- log_issue(
+        issues_log_interaction, outcome, i, "model_fit", "unstable_se",
+        "standard.errors contained NaN/Inf (near-singular Hessian) - treated as a failed fit"
+      )
+      
+      next
+    }
+    
+    
+    # Store coefficients and SEs
+    coef_list[[i]] <- coef(fit)
+    se_list[[i]]   <- se_fit
+    
+    # Complete-data degrees of freedom
+    df_com_vec[i] <- nrow(df_sub) - fit$edf
+    
+    conv_flags[i] <- TRUE
+  }
+  
+
+# Record convergence
+  convergence_log_interaction[[outcome]] <- conv_flags
+  
+  valid_idx <- which(conv_flags)
+  
+  
+  if (length(valid_idx) < n_imps) {
+    
+    reason_counts <- issues_log_interaction %>%
+      filter(outcome == !!outcome) %>%
+      count(issue, name = "n")
+    
+    reason_txt <- paste(sprintf("%s=%d", reason_counts$issue, reason_counts$n), collapse = ", ")
+    
+    message(sprintf(
+      "[%s] pooling across %d/%d imputations (dropped - %s). Full detail in issues_log_interaction.",
+      outcome, length(valid_idx), n_imps, reason_txt
+    ))
+  }
+  
+  
+  if (length(valid_idx) < 2) {
+    
+    reason_counts <- issues_log_interaction %>%
+      filter(outcome == !!outcome) %>%
+      count(issue, name = "n")
+    
+    reason_txt <- paste(sprintf("%s=%d", reason_counts$issue, reason_counts$n), collapse = ", ")
+    
+    warning(sprintf(
+      "[%s] only %d/%d imputations usable (need >= 2) - outcome skipped entirely from pooled results. Breakdown - %s.",
+      outcome, length(valid_idx), n_imps, reason_txt
+    ))
+    
+    next
+  }
+  
+  
+  coef_valid <- coef_list[valid_idx]
+  se_valid   <- se_list[valid_idx]
+  
+  df_com_avg <- mean(
+    df_com_vec[valid_idx]
+  )
+  
+  m <- length(valid_idx)
+  
+  
+# Rubin's rules + Barnard-Rubin degrees of freedom
+  pooled_rows <- lapply(
+    
+    seq_len(nrow(coef_valid[[1]])),
+    
+    function(r) {
+      
+      Q_i <- sapply(
+        coef_valid,
+        function(x) x[r, ]
+      )
+      
+      SE_i <- sapply(
+        se_valid,
+        function(x) x[r, ]
+      )
+      
+      
+      # Pooled coefficient
+      Q_bar <- rowMeans(Q_i)
+      
+      
+      # Within-imputation variance
+      U_bar <- rowMeans(
+        SE_i^2
+      )
+      
+      
+      # Between-imputation variance
+      B <- apply(
+        Q_i,
+        1,
+        stats::var
+      )
+      
+      
+      # Total variance
+      T_var <- U_bar +
+        (1 + 1 / m) * B
+      
+      SE_pooled <- sqrt(
+        T_var
+      )
+      
+      # Rubin degrees of freedom
+      df_old <- (m - 1) *
+        (
+          1 +
+            U_bar /
+            ((1 + 1 / m) * B)
+        )^2
+      
+      
+      # Barnard & Rubin adjustment
+      lambda <- (
+        (1 + 1 / m) * B
+      ) / T_var
+      
+      df_obs <- (
+        (df_com_avg + 1) /
+          (df_com_avg + 3)
+      ) *
+        df_com_avg *
+        (1 - lambda)
+      
+      
+      df_rubin <- 1 /
+        (
+          1 / df_old +
+            1 / df_obs
+        )
+      
+      # Test statistics and p-values
+      t_vals <- Q_bar /
+        SE_pooled
+      
+      p_vals <- 2 *
+        pt(
+          abs(t_vals),
+          df = df_rubin,
+          lower.tail = FALSE
+        )
+
+      # 95% confidence intervals on log-relative-risk scale
+      lower_95 <- Q_bar -
+        qt(
+          0.975,
+          df_rubin
+        ) *
+        SE_pooled
+      
+      upper_95 <- Q_bar +
+        qt(
+          0.975,
+          df_rubin
+        ) *
+        SE_pooled
+
+      # Exponentiate to obtain ORs
+      OR <- exp(
+        Q_bar
+      )
+      
+      OR_lower_95 <- exp(
+        lower_95
+      )
+      
+      OR_upper_95 <- exp(
+        upper_95
+      )
+      
+      
+      # Return pooled results
+      data.frame(
+        
+        outcome = outcome,
+        
+        contrast = rownames(
+          coef_valid[[1]]
+        )[r],
+        
+        term = names(
+          Q_bar
+        ),
+        
+        n_imps_used = m,
+        
+        estimate = Q_bar,
+        std.error = SE_pooled,
+        statistic = t_vals,
+        df = df_rubin,
+        
+        p.value = p_vals,
+        
+        lower_95 = lower_95,
+        upper_95 = upper_95,
+        
+        OR = OR,
+        OR_lower_95 = OR_lower_95,
+        OR_upper_95 = OR_upper_95,
+        
+        row.names = NULL
+      )
+    }
+  )
+  
+  
+  results_list_interaction[[outcome]] <- bind_rows(
+    pooled_rows
+  )
+}
+
+
+
+# Combine all outcomes
+final_results_interaction <- bind_rows(
+  results_list_interaction
+)
+
+# Benjamini-Hochberg FDR correction
+final_results_interaction <- final_results_interaction %>%
+  mutate(
+    p.fdr = NA_real_
+  )
+
+substantive_idx_interaction <- (
+  final_results_interaction$term != "(Intercept)"
+)
+
+
+final_results_interaction$p.fdr[
+  substantive_idx_interaction
+] <- p.adjust(
+  final_results_interaction$p.value[
+    substantive_idx_interaction
+  ],
+  method = "BH"
+)
+
+# Results table
+logistic_regression_final_results_interaction <- final_results_interaction %>%
+  
+  # Remove intercepts
+  filter(
+    term != "(Intercept)"
+  ) %>%
+  
+  # Create readable predictor names
+  mutate(
+    
+    term = case_when(
+      
+      term == "autismY" ~
+        "Autism",
+      
+      term == "disability_identity_c" ~
+        "Disability identity",
+      
+      term == "age_c" ~
+        "Age",
+      
+      term == "gender_3male" ~
+        "Gender: male",
+      
+      term == "gender_3other" ~
+        "Gender: other",
+      
+      term == "education_2university" ~
+        "Education: university",
+      
+      term == "country_3UK" ~
+        "Country: UK",
+      
+      term == "country_3Other" ~
+        "Country: other",
+      
+      term == "autismY:disability_identity_c" ~
+        "Autism × Disability identity",
+      
+      TRUE ~ term
+    ),
+    
+    outcome = case_when(
+      
+      outcome == "own_adhd" ~
+        "Self-reference",
+      
+      outcome == "other_adhd" ~
+        "Another's ADHD",
+      
+      outcome == "third_party_adhd" ~
+        "Others Referring to the person's own ADHD",
+      
+      TRUE ~ outcome
+    ),
+    
+    
+    # Add explicit reference category to contrast
+    contrast = case_when(
+      
+      contrast == "IF" ~
+        "IF vs PF",
+      
+      contrast == "both" ~
+        "Both vs PF",
+      
+      TRUE ~ contrast
+    ),
+    
+    
+    # Round effect estimates and CIs
+    OR = round(
+      OR,
+      2
+    ),
+    
+    OR_lower_95 = round(
+      OR_lower_95,
+      2
+    ),
+    
+    OR_upper_95 = round(
+      OR_upper_95,
+      2
+    ),
+    
+    
+    # Combine into a single bracketed 95% CI column
+    CI_95 = sprintf(
+      "[%.2f\u2013%.2f]",
+      OR_lower_95,
+      OR_upper_95
+    ),
+    
+    
+    # Round p-values to 3 decimal places, showing "< .001" for tiny values
+    p.fdr = round(
+      p.fdr,
+      3
+    ),
+    
+    p_FDR = ifelse(
+      p.fdr < .001,
+      "< .001",
+      sprintf("%.3f", p.fdr)
+    )
+  ) %>%
+  
+  
+  # Enforce manuscript row order
+  mutate(
+    
+    outcome = factor(
+      outcome,
+      levels = c(
+        "Self-reference",
+        "Another's ADHD",
+        "Others Referring to the person's own ADHD"
+      )
+    ),
+    
+    contrast = factor(
+      contrast,
+      levels = c(
+        "IF vs PF",
+        "Both vs PF"
+      )
+    ),
+    
+    term = factor(
+      term,
+      levels = c(
+        "Autism",
+        "Disability identity",
+        "Age",
+        "Gender: male",
+        "Gender: other",
+        "Education: university",
+        "Country: UK",
+        "Country: other",
+        "Autism × Disability identity"
+      )
+    )
+  ) %>%
+  
+  arrange(
+    outcome,
+    contrast,
+    term
+  ) %>%
+  
+  
+  # Select only manuscript-relevant columns
+  select(
+    Outcome = outcome,
+    Contrast = contrast,
+    Predictor = term,
+    OR = OR,
+    `95% CI` = CI_95,
+    `p (FDR)` = p_FDR
+  )
+
+
+# View table
+logistic_regression_final_results_interaction
+
+# Full issue log
+issues_log_interaction
+
+# Convergence summary
+convergence_summary_interaction <- data.frame(
+    outcome = adhd_vars,
+    n_imps_total = n_imps,
+    stringsAsFactors = FALSE
+  ) %>%
+  left_join(
+    issues_log_interaction %>% count(outcome, name = "n_dropped"),
+    by = "outcome"
+  ) %>%
+  mutate(
+    n_dropped = ifelse(is.na(n_dropped), 0, n_dropped),
+    n_used    = n_imps_total - n_dropped
+  )
+
+print(convergence_summary_interaction)
+
+# Breakdown by reason, per outcome
+print(
+  issues_log_interaction %>% count(outcome, issue, name = "n")
+)
+
+if (nrow(issues_log_interaction) > 0) {
+  warning(sprintf(
+    "%d fitting issue(s) were logged while pooling the interaction model across %d outcome(s) - see issues_log_interaction (columns: outcome, imputation, stage, issue, detail) and convergence_summary_interaction for the full picture.",
+    nrow(issues_log_interaction),
+    length(unique(issues_log_interaction$outcome))
+  ))
+}
+```
+
+### 3.4 Sensitivity analysis - observed data
+
+```{r sensitivity}
+# Helper to log issues
+log_issue_obs <- function(log, outcome, stage, issue, detail = NA_character_) {
+  bind_rows(
+    log,
+    data.frame(
+      outcome = outcome, stage = stage, issue = issue, detail = detail,
+      stringsAsFactors = FALSE
+    )
+  )
+}
+
+# Multinomial logistic regression on observed data (linear terms, no splines)
+results_list_sensitivity    <- list()
+convergence_log_sensitivity <- list()
+
+issues_log_sensitivity <- data.frame(
+  outcome = character(), stage = character(), issue = character(),
+  detail = character(), stringsAsFactors = FALSE
+)
+
+
+# Use observed dataset
+df_sub <- obs_df
+
+
+for (outcome in adhd_vars) {
+  
+  # Model formula
+  model_formula <- as.formula(
+    paste0(
+      outcome,
+      " ~ autism + disability_identity_c + age_c + gender_3 + education_2 + country_3"
+    )
+  )
+  
+  # Ensure outcome is a factor with PF as the reference category
+  df_sub[[outcome]] <- factor(
+    df_sub[[outcome]],
+    levels = c("PF", "IF", "both")
+  )
+  
+  # Enforce factor level order
+  gender_ref  <- setdiff(levels(factor(df_sub$gender_3)),    c("male", "other"))
+  country_ref <- setdiff(levels(factor(df_sub$country_3)),   c("UK", "Other"))
+  edu_ref     <- setdiff(levels(factor(df_sub$education_2)), "university")
+  
+  df_sub$gender_3    <- factor(df_sub$gender_3,    levels = c(gender_ref,  "male", "other"))
+  df_sub$country_3   <- factor(df_sub$country_3,   levels = c(country_ref, "UK", "Other"))
+  df_sub$education_2 <- factor(df_sub$education_2, levels = c(edu_ref,     "university"))
+  
+  
+  # Check that all outcome levels are present and non-sparse - name
+  # exactly which level(s) are missing vs. just thin, with counts
+  lvl_counts   <- table(df_sub[[outcome]])
+  missing_lvls <- setdiff(c("PF", "IF", "both"), names(lvl_counts))
+  sparse_lvls  <- names(lvl_counts)[lvl_counts < 5]
+  
+  if (length(missing_lvls) > 0 || length(sparse_lvls) > 0) {
+    
+    detail <- trimws(paste0(
+      if (length(missing_lvls) > 0)
+        sprintf("missing level(s): %s. ", paste(missing_lvls, collapse = ", ")),
+      if (length(sparse_lvls) > 0)
+        sprintf(
+          "level(s) with n < 5: %s.",
+          paste(sprintf("%s (n=%d)", sparse_lvls, lvl_counts[sparse_lvls]), collapse = ", ")
+        )
+    ))
+    
+    issues_log_sensitivity <- log_issue_obs(
+      issues_log_sensitivity, outcome, "outcome_check", "sparse_or_missing_level", detail
+    )
+    
+    next
+  }
+  
+  
+  # Fit multinomial model
+  fit_result <- tryCatch(
+    list(
+      status  = "ok",
+      fit     = multinom(model_formula, data = df_sub, trace = FALSE, maxit = 300),
+      message = NA_character_
+    ),
+    error   = function(e) list(status = "fit_error",   fit = NULL, message = conditionMessage(e)),
+    warning = function(w) list(status = "fit_warning", fit = NULL, message = conditionMessage(w))
+  )
+  
+  if (fit_result$status != "ok") {
+    
+    issues_log_sensitivity <- log_issue_obs(
+      issues_log_sensitivity, outcome, "model_fit", fit_result$status,
+      sprintf("n = %d rows. %s", nrow(df_sub), fit_result$message)
+    )
+    
+    next
+  }
+  
+  fit <- fit_result$fit
+  
+  
+  # Check convergence (multinom() fits via optim(); 0 = converged)
+  converged <- isTRUE(fit$convergence == 0)
+  
+  convergence_log_sensitivity[[outcome]] <- converged
+  
+  if (!converged) {
+    
+    conv_detail <- if (identical(fit$convergence, 1)) {
+      "hit the iteration limit (maxit = 300) without converging - consider raising maxit or simplifying the model"
+    } else {
+      sprintf("optim() returned convergence code %s (see ?optim for its meaning)", fit$convergence)
+    }
+    
+    issues_log_sensitivity <- log_issue_obs(
+      issues_log_sensitivity, outcome, "convergence", "non_convergence", conv_detail
+    )
+    
+    next
+  }
+  
+  
+  # Guard against a near-singular Hessian
+  se_fit <- summary(fit)$standard.errors
+  
+  if (any(!is.finite(se_fit))) {
+    
+    issues_log_sensitivity <- log_issue_obs(
+      issues_log_sensitivity, outcome, "model_fit", "unstable_se",
+      "standard.errors contained NaN/Inf (near-singular Hessian) - treated as a failed fit"
+    )
+    
+    next
+  }
+  
+  
+  # Store coefficients and SEs
+  coef_fit <- coef(fit)
+  
+  # Complete-data degrees of freedom
+  df_com <- nrow(df_sub) - fit$edf
+  
+  
+  
+# Calculate results
+  results_list_sensitivity[[outcome]] <- lapply(
+    
+    seq_len(nrow(coef_fit)),
+    
+    function(r) {
+      
+      Q_bar <- coef_fit[r, ]
+      SE_pooled <- se_fit[r, ]
+      
+      
+      # Test statistics and p-values
+      t_vals <- Q_bar /
+        SE_pooled
+      
+      p_vals <- 2 *
+        pt(
+          abs(t_vals),
+          df = df_com,
+          lower.tail = FALSE
+        )
+      
+      
+      # 95% confidence intervals on log-relative-risk scale
+      lower_95 <- Q_bar -
+        qt(
+          0.975,
+          df_com
+        ) *
+        SE_pooled
+      
+      upper_95 <- Q_bar +
+        qt(
+          0.975,
+          df_com
+        ) *
+        SE_pooled
+      
+      
+      # Exponentiate to obtain ORs
+      OR <- exp(
+        Q_bar
+      )
+      
+      OR_lower_95 <- exp(
+        lower_95
+      )
+      
+      OR_upper_95 <- exp(
+        upper_95
+      )
+      
+      
+      # Return results
+      data.frame(
+        
+        outcome = outcome,
+        
+        contrast = rownames(
+          coef_fit
+        )[r],
+        
+        term = names(
+          Q_bar
+        ),
+        
+        n_imps_used = 1,
+        
+        estimate = Q_bar,
+        std.error = SE_pooled,
+        statistic = t_vals,
+        df = df_com,
+        
+        p.value = p_vals,
+        
+        lower_95 = lower_95,
+        upper_95 = upper_95,
+        
+        OR = OR,
+        OR_lower_95 = OR_lower_95,
+        OR_upper_95 = OR_upper_95,
+        
+        row.names = NULL
+      )
+    }
+  ) %>%
+    
+    bind_rows()
+}
+
+
+
+# Combine all outcomes
+final_results_sensitivity <- bind_rows(
+  results_list_sensitivity
+)
+
+# Benjamini-Hochberg FDR correction
+final_results_sensitivity <- final_results_sensitivity %>%
+  mutate(
+    p.fdr = NA_real_
+  )
+
+substantive_idx_sensitivity <- (
+  final_results_sensitivity$term != "(Intercept)"
+)
+
+
+final_results_sensitivity$p.fdr[
+  substantive_idx_sensitivity
+] <- p.adjust(
+  final_results_sensitivity$p.value[
+    substantive_idx_sensitivity
+  ],
+  method = "BH"
+)
+
+# Results table
+logistic_regression_final_results_sensitivity <- final_results_sensitivity %>%
+  
+  # Remove intercepts
+  filter(
+    term != "(Intercept)"
+  ) %>%
+  
+  # Create readable predictor names
+  mutate(
+    
+    term = case_when(
+      
+      term == "autismY" ~
+        "Autism",
+      
+      term == "disability_identity_c" ~
+        "Disability identity",
+      
+      term == "age_c" ~
+        "Age",
+      
+      term == "gender_3male" ~
+        "Gender: male",
+      
+      term == "gender_3other" ~
+        "Gender: other",
+      
+      term == "education_2university" ~
+        "Education: university",
+      
+      term == "country_3UK" ~
+        "Country: UK",
+      
+      term == "country_3Other" ~
+        "Country: other",
+      
+      TRUE ~ term
+    ),
+    
+    outcome = case_when(
+      
+      outcome == "own_adhd" ~
+        "Self-reference",
+      
+      outcome == "other_adhd" ~
+        "Another's ADHD",
+      
+      outcome == "third_party_adhd" ~
+        "Others Referring to the person's own ADHD",
+      
+      TRUE ~ outcome
+    ),
+    
+    
+    # Add explicit reference category to contrast
+    contrast = case_when(
+      
+      contrast == "IF" ~
+        "IF vs PF",
+      
+      contrast == "both" ~
+        "Both vs PF",
+      
+      TRUE ~ contrast
+    ),
+    
+    
+    # Round effect estimates and CIs
+    OR = round(
+      OR,
+      2
+    ),
+    
+    OR_lower_95 = round(
+      OR_lower_95,
+      2
+    ),
+    
+    OR_upper_95 = round(
+      OR_upper_95,
+      2
+    ),
+    
+    
+    # Combine into a single bracketed 95% CI column
+    CI_95 = sprintf(
+      "[%.2f\u2013%.2f]",
+      OR_lower_95,
+      OR_upper_95
+    ),
+    
+    
+    # Round p-values to 3 decimal places, showing "< .001" for tiny values
+    p.fdr = round(
+      p.fdr,
+      3
+    ),
+    
+    p_FDR = ifelse(
+      p.fdr < .001,
+      "< .001",
+      sprintf("%.3f", p.fdr)
+    )
+  ) %>%
+  
+  
+  # Enforce manuscript row order 
+  mutate(
+    
+    outcome = factor(
+      outcome,
+      levels = c(
+        "Self-reference",
+        "Another's ADHD",
+        "Others Referring to the person's own ADHD"
+      )
+    ),
+    
+    contrast = factor(
+      contrast,
+      levels = c(
+        "IF vs PF",
+        "Both vs PF"
+      )
+    ),
+    
+    term = factor(
+      term,
+      levels = c(
+        "Autism",
+        "Disability identity",
+        "Age",
+        "Gender: male",
+        "Gender: other",
+        "Education: university",
+        "Country: UK",
+        "Country: other"
+      )
+    )
+  ) %>%
+  
+  arrange(
+    outcome,
+    contrast,
+    term
+  ) %>%
+  
+  
+  # Select only manuscript-relevant columns
+  select(
+    Outcome = outcome,
+    Contrast = contrast,
+    Predictor = term,
+    OR = OR,
+    `95% CI` = CI_95,
+    `p*` = p_FDR
+  )
+
+
+# View table
+logistic_regression_final_results_sensitivity
+
+
+# Full issue log
+issues_log_sensitivity
+
+# Diagnostics
+sensitivity_diagnostics <- data.frame(outcome = adhd_vars, stringsAsFactors = FALSE) %>%
+  left_join(
+    issues_log_sensitivity %>% select(outcome, issue, detail),
+    by = "outcome"
+  ) %>%
+  mutate(status = ifelse(is.na(issue), "fit_ok", issue))
+
+print(sensitivity_diagnostics)
+
+if (nrow(issues_log_sensitivity) > 0) {
+  warning(sprintf(
+    "%d outcome(s) had a fitting issue in the observed-data sensitivity analysis - see issues_log_sensitivity and sensitivity_diagnostics for detail.",
+    nrow(issues_log_sensitivity)
+  ))
+}
+```
+
+### 3.5 Model comparison with and without splines
+
+```{r model-comparison}
+# Compare model fit: spline (ns, df=3) vs linear specification of
+n_imps <- length(imp_dfs)
+
+fit_comparison_list <- list()
+
+for (outcome in adhd_vars) {
+
+  aic_full <- rep(NA_real_, n_imps);  aic_red <- rep(NA_real_, n_imps)
+  bic_full <- rep(NA_real_, n_imps);  bic_red <- rep(NA_real_, n_imps)
+  dev_full <- rep(NA_real_, n_imps);  dev_red <- rep(NA_real_, n_imps)
+  edf_full <- rep(NA_real_, n_imps);  edf_red <- rep(NA_real_, n_imps)
+  both_ok  <- rep(FALSE, n_imps)
+
+  form_full <- as.formula(paste0(outcome,
+    " ~ ns(age_c, df = 3) + gender_3 + autism + ns(disability_identity_c, df = 3) + education_2 + country_3"))
+  form_red  <- as.formula(paste0(outcome,
+    " ~ autism + disability_identity_c + age_c + gender_3 + education_2 + country_3"))
+
+  for (i in seq_len(n_imps)) {
+
+    df_sub <- imp_dfs[[i]]
+    df_sub[[outcome]] <- factor(df_sub[[outcome]], levels = c("PF", "IF", "both"))
+
+    lvl_counts <- table(df_sub[[outcome]])
+    if (length(lvl_counts) < 3 || any(lvl_counts < 5)) next
+
+    fit_full <- tryCatch(multinom(form_full, data = df_sub, trace = FALSE, maxit = 300),
+                          error = function(e) NULL, warning = function(w) NULL)
+    fit_red  <- tryCatch(multinom(form_red,  data = df_sub, trace = FALSE, maxit = 300),
+                          error = function(e) NULL, warning = function(w) NULL)
+
+    if (is.null(fit_full) || is.null(fit_red)) next
+    if (!isTRUE(fit_full$convergence == 0) || !isTRUE(fit_red$convergence == 0)) next
+
+    aic_full[i] <- AIC(fit_full);      aic_red[i] <- AIC(fit_red)
+    bic_full[i] <- BIC(fit_full);      bic_red[i] <- BIC(fit_red)
+    dev_full[i] <- fit_full$deviance;  dev_red[i] <- fit_red$deviance
+    edf_full[i] <- fit_full$edf;       edf_red[i] <- fit_red$edf
+    both_ok[i]  <- TRUE
+  }
+
+  ok <- which(both_ok)
+  m  <- length(ok)
+
+  if (m < 2) {
+    warning(sprintf(
+      "Outcome '%s': fewer than 2 imputations where BOTH models converged - comparison skipped.",
+      outcome
+    ))
+    next
+  }
+  if (m < n_imps) {
+    warning(sprintf(
+      "Outcome '%s': fit comparison uses %d/%d imputations (dropped where either model failed to converge).",
+      outcome, m, n_imps
+    ))
+  }
+
+  # LR chi-square per imputation.
+  lr_stat <- dev_red[ok] - dev_full[ok]
+  lr_stat[lr_stat < 0] <- 0
+
+  k_per_imp <- edf_full[ok] - edf_red[ok]
+  if (length(unique(round(k_per_imp, 4))) > 1) {
+    warning(sprintf(
+      "Outcome '%s': parameter-count difference between models varies across imputations (%s) - using the mean as k.",
+      outcome, paste(round(k_per_imp, 2), collapse = ", ")
+    ))
+  }
+  k <- mean(k_per_imp)
+
+  # D2 pooling
+  sq    <- sqrt(lr_stat)
+  d_bar <- d_bar <- mean(sq)^2
+  r3    <- (1 + 1/m) * stats::var(sq)
+  D2    <- (d_bar / k - ((m + 1) / (m - 1)) * r3) / (1 + r3)
+  w     <- k^(-3/m) * (m - 1) * (1 + 1/r3)^2
+  p_D2  <- pf(D2, df1 = k, df2 = w, lower.tail = FALSE)
+
+  fit_comparison_list[[outcome]] <- data.frame(
+    outcome     = outcome,
+    n_imps_used = m,
+    k_params    = k,
+    AIC_spline  = mean(aic_full[ok]),
+    AIC_linear  = mean(aic_red[ok]),
+    delta_AIC   = mean(aic_full[ok]) - mean(aic_red[ok]),  
+    BIC_spline  = mean(bic_full[ok]),
+    BIC_linear  = mean(bic_red[ok]),
+    delta_BIC   = mean(bic_full[ok]) - mean(bic_red[ok]),   
+    LR_D2       = D2,
+    df1         = k,
+    df2         = w,
+    p.value     = p_D2
+  )
+}
+
+model_fit_comparison <- bind_rows(fit_comparison_list) %>%
+  mutate(p.fdr = p.adjust(p.value, method = "BH")) %>%
+  mutate(across(where(is.numeric), ~ round(., 3)))
+
+print(model_fit_comparison)
+```
+
+## 4. Preferences for PF vs IF by language user group
+
+### 4.1 Mean appropriateness for each user group
+
+```{r mean-appropriateness-by-group}
+# User types
+user_types <- c("healthcare", "educator", "media", "pwd", "family", "public")
+
+# Compute means for PF and IF directly
+mean_table <- data.frame(
+  user_type = user_types,
+  PF_mean = sapply(user_types, function(u) mean(obs_df[[paste0(u, "_pf")]], na.rm = TRUE)),
+  IF_mean = sapply(user_types, function(u) mean(obs_df[[paste0(u, "_if")]], na.rm = TRUE))
+)
+
+# Round to 2 decimals
+mean_table <- mean_table %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+
+mean_table
+```
+
+### 4.2 Graph of appropriateness across user groups
+
+```{r graph-appropriateness-by-user}
+# Convert mean_table to long format for plotting
+plot_data <- mean_table %>%
+  pivot_longer(
+    cols = c(PF_mean, IF_mean),
+    names_to = "language_type",
+    values_to = "mean_score"
+  ) %>%
+  mutate(
+    language_type = dplyr::recode(
+      language_type,
+      "PF_mean" = "PF",
+      "IF_mean" = "IF"
+    ),
+    language_type = factor(language_type, levels = c("PF", "IF")),
+    user_type = factor(
+      user_type,
+      levels = c("healthcare", "educator", "media", "public", "family", "pwd")
+    ),
+    # Shift so the bar baseline sits at 1 (the scale minimum)
+    mean_shifted = mean_score - 1
+  )
+
+# Create bar plot
+ggplot(
+  plot_data,
+  aes(x = user_type, y = mean_shifted, fill = language_type)
+) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge(width = 0.7),
+    width = 0.6
+  ) +
+  
+  # Wrap long x-axis labels
+  scale_x_discrete(
+    labels = c(
+      "healthcare" = "Healthcare",
+      "educator"   = "Education",
+      "media"      = "The media",
+      "pwd"        = "People with\ndisabilities",
+      "family"     = "Friends and\nfamily",
+      "public"     = "The public"
+    )
+  ) +
+  
+  # y-axis shows the true 1-5 scale (positions are shifted by -1)
+  scale_y_continuous(
+    breaks = 0:4,
+    labels = 1:5
+  ) +
+  
+  # PF/IF colours and legend labels
+  scale_fill_manual(
+    values = c(
+      "PF" = "#2F8FCC",
+      "IF" = "#FFB000"
+    ),
+    labels = c(
+      "PF" = "Person-first",
+      "IF" = "Identity-first"
+    )
+  ) +
+  
+  labs(
+    x = "Setting/User Group",
+    y = "Mean Appropriateness Score",
+    fill = ""
+  ) +
+  
+  # Labels indicating direction of appropriateness
+  annotate(
+    "text",
+    x = 0.1,
+    y = -0.3,
+    label = "Less\nappropriate",
+    hjust = 0.5,
+    vjust = 1,
+    size = 4,
+    color = "grey30"
+  ) +
+  annotate(
+    "text",
+    x = 0.1,
+    y = 4.1,
+    label = "More\nappropriate",
+    hjust = 0.5,
+    vjust = -0.5,
+    size = 4,
+    color = "grey30"
+  ) +
+  
+  coord_cartesian(
+    ylim = c(0, 4.3),
+    clip = "off"
+  ) +
+  
+  theme_minimal(base_size = 16) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "bottom",
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1,
+      vjust = 1,
+      size = 11,
+      lineheight = 0.9
+    ),
+    axis.text.y = element_text(
+      size = 12
+    ),
+    axis.title.x = element_text(
+      margin = margin(t = 20)
+    ),
+    axis.title.y = element_text(
+      size = 14,
+      margin = margin(r = 15)
+    ),
+    plot.margin = margin(
+      t = 10,
+      r = 10,
+      b = 45,
+      l = 10
+    )
+  )
+
+ggsave("appropriateness_plot.png", height = 8, width = 09, units = "in", dpi = 800)
+```
+
+### 4.3 Statistical comparison of PF vs IF for each user group
+
+```{r compare-pf-if-user}
+# Reshape data into paired PF / IF observations
+pf_if_cols <- grep("_(pf|if)$", names(obs_df), value = TRUE)
+
+df_long <- obs_df %>%
+  pivot_longer(
+    cols = all_of(pf_if_cols),
+    names_to = c("user_group", "preference"),
+    names_pattern = "(.*)_(pf|if)$",
+    values_to = "score"
+  ) %>%
+  mutate(
+    preference = factor(
+      preference,
+      levels = c("pf", "if"),
+      labels = c("PF", "IF")
+    )
+  )
+
+# Wilcoxon signed-rank tests
+wilcox_results <- bind_rows(
+  
+  lapply(unique(df_long$user_group), function(ug) {
+    
+    # Reshape PF and IF ratings into paired observations
+    df_wide <- df_long %>%
+      filter(user_group == ug) %>%
+      pivot_wider(
+        names_from = preference,
+        values_from = score
+      )
+    
+    # Keep complete PF/IF pairs
+    valid <- !is.na(df_wide$PF) & !is.na(df_wide$IF)
+    
+    pf_scores <- df_wide$PF[valid]
+    if_scores <- df_wide$IF[valid]
+    
+    n <- length(pf_scores)
+    
+    # Skip groups with fewer than two complete pairs
+    if (n < 2) {
+      return(NULL)
+    }
+    
+    # Paired differences (PF - IF), and non-zero differences only.
+    # wilcox.test() drops zero differences, so the W statistic, p-value,
+    # HL estimate and CI are all based on the non-zero differences.
+    d  <- pf_scores - if_scores
+    dz <- d[d != 0]
+    n_nonzero <- length(dz)
+    n_ties    <- n - n_nonzero
+    
+    # Skip groups with fewer than two non-tied pairs
+    if (n_nonzero < 2) {
+      return(NULL)
+    }
+    
+    test <- wilcox.test(
+      pf_scores,
+      if_scores,
+      paired = TRUE,
+      exact = FALSE,
+      conf.int = TRUE,
+      conf.level = 0.95
+    )
+    
+    # Rank-biserial correlation for paired data, computed on the same
+    # non-zero differences used by wilcox.test():
+    # r = (sum of positive ranks - sum of negative ranks) / total rank sum
+    rk   <- rank(abs(dz))
+    r_rb <- (sum(rk[dz > 0]) - sum(rk[dz < 0])) / sum(rk)
+    
+    # Store results
+    data.frame(
+      user_group = ug,
+      
+      # All complete pairs, and the subset the test actually uses
+      n_pairs   = n,
+      n_nonzero = n_nonzero,
+      n_ties    = n_ties,
+      
+      # Descriptive medians
+      median_PF = median(pf_scores),
+      median_IF = median(if_scores),
+      
+      # Hodges-Lehmann estimate (based on non-zero differences)
+      HL_estimate = as.numeric(test$estimate),
+      
+      # Wilcoxon signed-rank statistic (sum of positive ranks)
+      W = as.numeric(test$statistic),
+      
+      # Raw p-value
+      p_value = test$p.value,
+      
+      # 95% confidence interval for HL estimate
+      CI_lower = if (!is.null(test$conf.int)) {
+        test$conf.int[1]
+      } else {
+        NA
+      },
+      
+      CI_upper = if (!is.null(test$conf.int)) {
+        test$conf.int[2]
+      } else {
+        NA
+      },
+      
+      # Rank-biserial correlation
+      rank_biserial_r = r_rb
+    )
+  })
+)
+
+# BH/FDR correction across the six comparisons
+wilcox_results <- wilcox_results %>%
+  mutate(
+    p_fdr = p.adjust(
+      p_value,
+      method = "BH"
+    )
+  )
+
+# Format final Wilcoxon results
+final_pw_wilcoxon <- wilcox_results %>%
+  mutate(
+    
+    # Round descriptive statistics
+    median_PF = round(median_PF, 2),
+    median_IF = round(median_IF, 2),
+    
+    # Round Hodges-Lehmann estimate
+    HL_estimate = round(HL_estimate, 2),
+    
+    # Round Wilcoxon statistic
+    W = round(W, 3),
+    
+    # Round effect size
+    rank_biserial_r = round(rank_biserial_r, 3),
+    
+    # Round confidence intervals
+    CI_lower = round(CI_lower, 2),
+    CI_upper = round(CI_upper, 2),
+    
+    # Format raw p-values
+    p_value = ifelse(
+      p_value < .001,
+      "< .001",
+      sprintf("%.3f", p_value)
+    ),
+    
+    # Format FDR-adjusted p-values
+    p_fdr = ifelse(
+      p_fdr < .001,
+      "< .001",
+      sprintf("%.3f", p_fdr)
+    )
+  )
+
+# Final results
+final_pw_wilcoxon
+```

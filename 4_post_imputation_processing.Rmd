@@ -1,0 +1,87 @@
+---
+title: "ADHD language study multiple imputation"
+author: "Emily Friedel"
+date: "`r Sys.Date()`"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Setup
+
+### Load libraries
+
+```{r libraries}
+library(tidyverse)
+library(here)
+```
+
+### Import imputed dfs
+
+```{r import-data}
+imp_dfs <- readRDS(here("imputed_dfs.rds"))
+```
+
+## 1. Create disability identity score and centre
+
+```{r disability-identity-score}
+# Compute grand mean across imputations
+all_scores <- unlist(lapply(imp_dfs, function(df) {
+  with(df,
+       (6 - disability_identity_1) +
+       (6 - disability_identity_2) +
+       disability_identity_3 +
+       disability_identity_4 +
+       (6 - disability_identity_5) +
+       disability_identity_6 +
+       disability_identity_7 +
+       (6 - disability_identity_8))
+}))
+
+grand_mean_di <- mean(all_scores, na.rm = TRUE)
+
+imp_dfs <- lapply(imp_dfs, function(df) {
+  df %>%
+    mutate(
+      disability_identity_total =
+        (6 - disability_identity_1) +
+        (6 - disability_identity_2) +
+        disability_identity_3 +
+        disability_identity_4 +
+        (6 - disability_identity_5) +
+        disability_identity_6 +
+        disability_identity_7 +
+        (6 -disability_identity_8),
+      disability_identity_c = disability_identity_total - grand_mean_di
+    )
+})
+
+summary(imp_dfs[[1]]$disability_identity_c)
+mean(imp_dfs[[1]]$disability_identity_c, na.rm = TRUE)
+```
+
+## 2. Grand mean centre age
+
+```{r gmc-age}
+# Compute grand mean of age across all imputations
+all_ages <- unlist(lapply(imp_dfs, function(df) df$age))
+grand_mean_age <- mean(all_ages, na.rm = TRUE)
+
+# Create a new variable 'age_c' centered on the grand mean
+imp_dfs <- lapply(imp_dfs, function(df) {
+  df %>% mutate(age_c = age - grand_mean_age)
+})
+
+summary(imp_dfs[[1]]$age_c)
+mean(imp_dfs[[1]]$age_c, na.rm = TRUE)
+```
+
+## 3. Save modified imputed dfs
+
+```{r export}
+saveRDS(imp_dfs, here("imp_dfs.rds"))
+```

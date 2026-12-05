@@ -1,0 +1,565 @@
+---
+title: "ADHD language study data processing"
+author: "Emily Friedel"
+date: "`r Sys.Date()`"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Setup
+
+### Load libraries
+
+```{r libraries}
+library(tidyverse)
+library(ggplot2)
+library(VIM)
+library(mice)
+library(here)
+```
+
+### Import survey data
+
+```{r import-data}
+adhd_language_raw <- read_csv(here("adhd_language_raw.csv"))
+  
+head(adhd_language_raw)
+problems(adhd_language_raw)
+```
+
+## 1. Basic cleaning
+
+### 1.1 Remove metadata rows and unused columns
+
+```{r remove-metadata}
+adhd_language_raw <- adhd_language_raw[-c(1, 2), ]
+adhd_language_raw <- adhd_language_raw[, -c(1:7, 9:11)]
+head(adhd_language_raw)
+```
+
+### 1.2 Rename columns
+
+```{r rename-cols}
+adhd_language_clean <- adhd_language_raw %>%
+  rename(
+    pls = Q5,
+    consent = Q6,
+    age_18 = Q7,
+    age = Q8,
+    gender = Q9,
+    country = Q10,
+    education = Q11,
+    adhd = Q12,
+    how_diagnosed = Q13,
+    age_diagnosed = Q14,
+    relatives_adhd = Q15,
+    what_is_adhd = Q17,
+    adhd_other_text = Q17_3_TEXT,
+    other_conditions = Q18,
+    condition_names = Q19,
+    other_visibility = Q20,
+    dyslexia_pref = Q23,
+    autism_pref = Q24,
+    depression_pref = Q25,
+    paraplegia_pref = Q26,
+    diabetes_pref = Q27,
+    blind_pref = Q28,
+    pf_if_knowledge = Q29,
+    healthcare_pf = Q31_1,
+    healthcare_if = Q31_2,
+    educator_pf = Q32_1,
+    educator_if = Q32_2,
+    media_pf = Q33_1,
+    media_if = Q33_2,
+    pwd_pf = Q34_1,
+    pwd_if = Q34_2,
+    family_pf = Q35_1,
+    family_if = Q35_2,
+    public_pf = Q36_1,
+    public_if = Q36_2,
+    own_adhd = Q37,
+    other_adhd = Q38,
+    third_party_adhd = Q39,
+    disability_identity_1 = Q40_1,
+    disability_identity_2 = Q40_2,
+    disability_identity_3 = Q40_3,
+    disability_identity_4 = Q40_4,
+    disability_identity_5 = Q40_5,
+    disability_identity_6 = Q40_6,
+    disability_identity_7 = Q40_7,
+    disability_identity_8 = Q40_8
+  )
+
+head(adhd_language_clean)
+str(adhd_language_clean)
+```
+
+### 1.3 Exclusions
+
+```{r apply-exclusions}
+# Helper function
+apply_filter <- function(df, condition, label) {
+  n_before <- nrow(df)
+  df <- df %>% filter({{ condition }})
+  message(label, ": removed ", n_before - nrow(df))
+  df
+}
+
+#Exclusions
+adhd_language_clean <- adhd_language_clean %>%
+  apply_filter(!is.na(pls) & pls != "2", "PLS") %>%
+  apply_filter(!is.na(consent) & consent != "2", "Consent") %>%
+  apply_filter(!is.na(age_18) & age_18 != "2", "Age < 18") %>%
+  apply_filter(!is.na(adhd) & adhd == "2", "No ADHD")
+
+print(paste("Participants remaining:", nrow(adhd_language_clean)))
+```
+
+## 2. Variable processing
+
+### 2.1 Recoding
+
+```{r recoding}
+adhd_language_clean <- adhd_language_clean %>%
+  mutate(
+    age = as.numeric(age),
+    age_diagnosed = as.numeric(age_diagnosed),
+    across(
+      c(
+        starts_with("healthcare_"),
+        starts_with("educator_"),
+        starts_with("media_"),
+        starts_with("pwd_"),
+        starts_with("family_"),
+        starts_with("public_"),
+        starts_with("disability_identity_")
+      ),
+      as.numeric
+    )
+  )
+
+adhd_language_clean <- adhd_language_clean %>%
+  mutate(
+    gender = factor(case_when(
+      gender == 1 ~ "female",
+      gender == 2 ~ "male",
+      gender == 3 ~ "trans/diverse",
+      gender == 4 ~ "non_binary",
+      gender == 6 ~ "prefer_not",
+      gender == 7 ~ "self_describe",
+      TRUE ~ NA_character_
+    )),
+    education = factor(case_when(
+      education == 1 ~ "high_school",
+      education == 2 ~ "uni_undergrad",
+      education == 3 ~ "uni_postgrad",
+      education == 4 ~ "tafe",
+      TRUE ~ NA_character_
+    )),
+    how_diagnosed = factor(case_when(
+      how_diagnosed == 1 ~ "clinician",
+      how_diagnosed == 2 ~ "self_identify",
+      how_diagnosed == 3 ~ "other",
+      TRUE ~ NA_character_
+    )),
+    relatives_adhd = factor(case_when(
+      relatives_adhd == 1 ~ "N",
+      relatives_adhd == 2 ~ "Y",
+      TRUE ~ NA_character_
+    )),
+    other_conditions = factor(case_when(
+      other_conditions == 1 ~ "Y",
+      other_conditions == 2 ~ "N",
+      TRUE ~ NA_character_
+    )),
+    other_visibility = factor(case_when(
+      other_visibility == 1 ~ "visible",
+      other_visibility == 2 ~ "invisible",
+      other_visibility == 3 ~ "both",
+      TRUE ~ NA_character_
+    )),
+    pf_if_knowledge = factor(case_when(
+      pf_if_knowledge == 1 ~ "Y",
+      pf_if_knowledge == 2 ~ "N",
+      TRUE ~ NA_character_
+    )),
+    country = factor(case_when(
+      country == 9 ~ "Australia",
+      country == 10 ~ "Austria",
+      country == 17 ~ "Belgium",
+      country == 31 ~ "Canada",
+      country == 60 ~ "Finland",
+      country == 65 ~ "Germany",
+      country == 78 ~ "India",
+      country == 82 ~ "Ireland",
+      country == 86 ~ "Japan",
+      country == 94 ~ "Latvia",
+      country == 101 ~ "Luxembourg",
+      country == 122 ~ "Netherlands",
+      country == 123 ~ "NZ",
+      country == 161 ~ "South_Africa",
+      country == 163 ~ "Spain",
+      country == 169 ~ "Switzerland",
+      country == 172 ~ "Thailand",
+      country == 185 ~ "UK",
+      country == 187 ~ "US",
+      country == 192 ~ "Vietnam",
+      TRUE ~ NA_character_
+    ))
+  )
+
+
+pf_vars <- c(
+  "dyslexia_pref", "autism_pref", "depression_pref",
+  "paraplegia_pref", "diabetes_pref", "blind_pref"
+)
+
+adhd_language_clean <- adhd_language_clean %>%
+  mutate(across(all_of(pf_vars),
+                ~ factor(.x, levels = c(1, 2), labels = c("PF", "IF"))))
+
+adhd_language_clean <- adhd_language_clean %>%
+  mutate(across(c(own_adhd, other_adhd, third_party_adhd),
+                ~ factor(.x, levels = c(1, 2, 3), labels = c("PF", "IF", "both"))))
+```
+
+### 2.2 Autism flag
+
+```{r autism-flag}
+adhd_language_clean <- adhd_language_clean %>%
+  mutate(
+    what_is_adhd = what_is_adhd %>%
+      as.character() %>%
+      trimws() %>%
+      gsub("\\s+", "", .),
+    autism = factor(case_when(
+      other_conditions == "N" ~ "N",
+      !is.na(condition_names) & grepl("auti", condition_names, ignore.case = TRUE) ~ "Y",
+      !is.na(condition_names) ~ "N",
+      TRUE ~ NA_character_
+    ))
+  )
+
+sum(is.na(adhd_language_clean$autism))
+```
+
+### 2.3 Age diagnosed > age to NA
+
+```{r age-diagnosed-clean}
+adhd_language_clean %>%
+  filter(!is.na(age), !is.na(age_diagnosed), age_diagnosed > age) %>%
+  summarise(n_meet_criterion = n())
+
+adhd_language_clean %>%
+  filter(!is.na(age), !is.na(age_diagnosed), age_diagnosed > age) %>%
+  select(ResponseId, age, age_diagnosed)
+
+adhd_language_clean <- adhd_language_clean %>%
+  mutate(
+    age_diagnosed = if_else(
+      !is.na(age) & !is.na(age_diagnosed) & age_diagnosed > age,
+      NA_real_,
+      age_diagnosed
+    )
+  )
+```
+
+## 3. Create analytic dataset
+
+```{r select-dataset}
+adhd_language_clean <- adhd_language_clean %>% 
+  select(
+  ResponseId, age, gender, country, education, how_diagnosed, age_diagnosed,
+  relatives_adhd, what_is_adhd, adhd_other_text, other_conditions, autism, 
+  other_visibility, dyslexia_pref, autism_pref, depression_pref, paraplegia_pref,
+  diabetes_pref, blind_pref, pf_if_knowledge,
+  healthcare_pf, healthcare_if, educator_pf, educator_if,
+  media_pf, media_if, pwd_pf, pwd_if, family_pf, family_if,
+  public_pf, public_if, own_adhd, other_adhd, third_party_adhd,
+  disability_identity_1, disability_identity_2, disability_identity_3,
+  disability_identity_4, disability_identity_5, disability_identity_6,
+  disability_identity_7, disability_identity_8
+  )
+
+head(adhd_language_clean)
+```
+
+## 4. Missingness pattern
+
+```{r missingness-pattern}
+# Visual overview of missingness
+missing_data <- adhd_language_clean %>%
+  select(-adhd_other_text)
+
+# VIM::aggr() plot of missing values per variable
+aggr(missing_data, numbers = TRUE)
+
+# mice::md.pattern() - matrix of missing data patterns.
+md.pattern(missing_data, rotate.names = TRUE)
+
+# --- Build a tidy summary table of the missingness patterns ----------------
+
+# Re-run md.pattern() without plotting, just to capture its output matrix.
+pat <- md.pattern(missing_data, plot = FALSE)
+
+# remove unnecessary elements
+n_patterns <- nrow(pat) - 1   # number of distinct missingness patterns
+n_vars     <- ncol(pat) - 1   # number of actual variables
+
+# Subset out just the 0/1 pattern grid (1 = observed, 0 = missing),
+# excluding the totals row/column.
+pattern_matrix <- pat[1:n_patterns, 1:n_vars, drop = FALSE]
+
+# The row names of md.pattern()'s output are the number of participants
+# matching each pattern - convert from string to numeric.
+counts <- as.numeric(rownames(pat)[1:n_patterns])
+
+n_missing <- pat[1:n_patterns, ncol(pat)]
+
+# For each pattern (row), find which variable names are coded 0
+# (i.e. missing in that pattern).
+missing_vars_list <- apply(
+  pattern_matrix, 1,
+  function(row) names(row)[row == 0]
+)
+
+# Assemble into a tidy summary
+pattern_summary <- tibble(
+  n_participants = counts,
+  n_vars_missing = n_missing,
+  vars_missing   = sapply(missing_vars_list, paste, collapse = ", ")
+) %>%
+  arrange(desc(n_vars_missing))
+
+print(pattern_summary, n = Inf)
+```
+
+### 4.1 Remove participants with insufficient data
+
+```{r remove-insufficent-data}
+n_before <- nrow(adhd_language_clean)
+
+# Remove participants with insufficient data (<20 complete responses after accounting for the ResponseID column)
+adhd_language_clean <- adhd_language_clean %>%
+  mutate(n_complete = rowSums(!is.na(.))) %>%
+  apply_filter(n_complete >= 21, "Participants removed")
+
+n_removed <- n_before - nrow(adhd_language_clean)
+
+print(paste("Participants remaining:", nrow(adhd_language_clean)))
+```
+
+### 4.2 Missingness pattern after removing participants with insufficient data
+
+```{r missingness-pattern-2}
+# Visual overview of missingness
+missing_data <- adhd_language_clean %>%
+  select(-adhd_other_text)
+
+# VIM::aggr() plot of missing values per variable
+aggr(missing_data, numbers = TRUE)
+
+# mice::md.pattern() - matrix of missing data patterns.
+md.pattern(missing_data, rotate.names = TRUE)
+
+# --- Build a tidy summary table of the missingness patterns ----------------
+
+# Re-run md.pattern() without plotting, just to capture its output matrix.
+pat <- md.pattern(missing_data, plot = FALSE)
+
+# remove unnecessary elements
+n_patterns <- nrow(pat) - 1   # number of distinct missingness patterns
+n_vars     <- ncol(pat) - 1   # number of actual variables
+
+# Subset out just the 0/1 pattern grid (1 = observed, 0 = missing),
+# excluding the totals row/column.
+pattern_matrix <- pat[1:n_patterns, 1:n_vars, drop = FALSE]
+
+# The row names of md.pattern()'s output are the number of participants
+# matching each pattern - convert from string to numeric.
+counts <- as.numeric(rownames(pat)[1:n_patterns])
+
+n_missing <- pat[1:n_patterns, ncol(pat)]
+
+# For each pattern (row), find which variable names are coded 0
+# (i.e. missing in that pattern).
+missing_vars_list <- apply(
+  pattern_matrix, 1,
+  function(row) names(row)[row == 0]
+)
+
+# Assemble into a tidy summary
+pattern_summary <- tibble(
+  n_participants = counts,
+  n_vars_missing = n_missing,
+  vars_missing   = sapply(missing_vars_list, paste, collapse = ", ")
+) %>%
+  arrange(desc(n_vars_missing))
+
+print(pattern_summary, n = Inf)
+```
+
+### 4.3 Missing at random (MAR) check
+
+```{r mar-check}
+# Regress other predictors onto missingness for age to assess potential MAR
+adhd_language_clean <- adhd_language_clean %>%
+  mutate(age_miss = factor(if_else(is.na(age), "Missing", "Observed")))
+
+age_mar_model <- glm(
+  age_miss ~ gender + education + autism + own_adhd + other_adhd + third_party_adhd +
+    disability_identity_1 + disability_identity_2 + disability_identity_3 +
+    disability_identity_4 + disability_identity_5 + disability_identity_6 +
+    disability_identity_7 + disability_identity_8,
+  data = adhd_language_clean,
+  family = binomial
+)
+
+# Regression summary
+summary(age_mar_model)
+```
+
+### 4.4 Missingness summary
+
+```{r missingngess}
+# Columns of interest
+cols_of_interest <- c(
+  "age", "gender", "country", "education", "how_diagnosed", "age_diagnosed",
+  "relatives_adhd", "what_is_adhd", "other_conditions", "autism", "other_visibility",
+  "dyslexia_pref", "autism_pref", "depression_pref", "paraplegia_pref",
+  "diabetes_pref", "blind_pref", "pf_if_knowledge",
+  "healthcare_pf", "healthcare_if", "educator_pf", "educator_if",
+  "media_pf", "media_if", "pwd_pf", "pwd_if", "family_pf", "family_if",
+  "public_pf", "public_if", "own_adhd", "other_adhd", "third_party_adhd",
+  "disability_identity_1", "disability_identity_2", "disability_identity_3",
+  "disability_identity_4", "disability_identity_5", "disability_identity_6",
+  "disability_identity_7", "disability_identity_8"
+  )
+
+# Compute number missing and percent missing
+missing_summary <- data.frame(
+  Variable = cols_of_interest,
+  Missing = sapply(adhd_language_clean[cols_of_interest], function(x) sum(is.na(x))),
+  Percent_Missing = sapply(adhd_language_clean[cols_of_interest], function(x) mean(is.na(x)) * 100),
+  row.names = NULL
+  )
+missing_summary$Percent_Missing <- round(missing_summary$Percent_Missing, 1) # rounding
+
+# Print table
+print(missing_summary)
+```
+
+## 5. Variables for assumption checks/sensitivity analyses
+
+### 5.1 Check cell counts
+
+```{r cell-counts}
+# Variables
+adhd_vars <- c("own_adhd", "other_adhd", "third_party_adhd")
+predictors <- c("gender", "education", "country", "autism")
+
+# Loop through outcomes and predictors
+for (outcome in adhd_vars) {
+  cat("\nOutcome:", outcome, "\n")
+  for (pred in predictors) {
+    cat("Predictor:", pred, "\n")
+    print(table(adhd_language_clean[[outcome]], adhd_language_clean[[pred]]))
+    cat("\n")
+  }
+}
+```
+
+### 5.1 Collapse gender, country & education
+
+```{r collapse-variables}
+## Gender (3-level)
+adhd_language_clean <- adhd_language_clean %>%
+  mutate(
+    gender_3 = fct_collapse(
+      gender,
+      female = "female",
+      male = "male",
+      other = c("non_binary", "trans/diverse", "self_describe", "prefer_not")
+    )
+  )
+
+## Country (3-level)
+adhd_language_clean <- adhd_language_clean %>%
+  mutate(
+    country_3 = fct_collapse(
+      country,
+      Australia = "Australia",
+      UK = "UK",
+      Other = setdiff(levels(country), c("Australia", "UK"))
+    )
+  )
+
+## Education (2-level)
+adhd_language_clean <- adhd_language_clean %>%
+  mutate(
+    education_2 = fct_collapse(
+      education,
+      university = c("uni_undergrad", "uni_postgrad"),
+      non_university = c("high_school", "tafe")
+    )
+  )
+
+# Checks
+head(adhd_language_clean$gender_3)
+head(adhd_language_clean$country_3)
+head(adhd_language_clean$education_2)
+```
+
+### 5.2 Disability identity and age centred
+
+```{r sensitivity-variables}
+# Calculate disability identity total including reverse coding items (6-)
+adhd_language_clean <- adhd_language_clean %>%
+  mutate(
+    disability_identity_total = if_else(
+      if_any(
+        c(
+          disability_identity_1, disability_identity_2,
+          disability_identity_3, disability_identity_4,
+          disability_identity_5, disability_identity_6,
+          disability_identity_7, disability_identity_8
+        ),
+        is.na
+      ),
+      NA_real_,
+      (6 - disability_identity_1) +
+        (6 - disability_identity_2) +
+        disability_identity_3 +
+        disability_identity_4 +
+        (6 - disability_identity_5) +
+        disability_identity_6 +
+        disability_identity_7 +
+        (6 - disability_identity_8)
+    ),
+
+    # Grand-mean centre age
+    age_c = age - mean(age, na.rm = TRUE),
+
+    # Grand-mean centre disability identity
+    disability_identity_c =
+      disability_identity_total -
+      mean(disability_identity_total, na.rm = TRUE)
+  )
+
+head(adhd_language_clean$age_c)
+head(adhd_language_clean$disability_identity_c)
+```
+
+## 6. Save clean dataframe
+
+```{r export-clean-df}
+adhd_language_clean <- adhd_language_clean %>%
+  select(-n_complete, -age_miss)
+
+write_csv(adhd_language_clean, here("adhd_language_clean.csv"))
+```
